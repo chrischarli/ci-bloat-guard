@@ -4,14 +4,16 @@ import { renderMarkdownReport, STICKY_COMMENT_MARKER } from '../src/reporter';
 import { GuardReport } from '../src/types';
 
 describe('budget and reporter', () => {
-  it('flags exceeded duration, cost, and high-severity bloat budgets', () => {
+  it('flags exceeded duration, cost, and high-severity bloat budgets and renders total + wall-clock rows', () => {
     const ci = {
       currentRun: {
         runId: 123,
         workflowName: 'CI',
         totalDurationSec: 240,
+        wallClockDurationSec: 150,
         totalBilledMinutes: 5,
         totalEstimatedCostUsd: 0.4,
+        excludedInProgressJobs: 0,
         jobs: [
           {
             id: 1,
@@ -29,10 +31,12 @@ describe('budget and reporter', () => {
         baseBranch: 'main',
         sampleCount: 5,
         avgDurationSec: 120,
+        avgWallClockSec: 100,
         avgBilledMinutes: 2,
         avgCostUsd: 0.16,
         durationDeltaSec: 120,
         durationDeltaPct: 100,
+        wallClockDeltaSec: 50,
         billedMinutesDelta: 3,
         costDeltaUsd: 0.24,
       },
@@ -87,14 +91,42 @@ describe('budget and reporter', () => {
       },
       bloat,
       budget,
-      generatedAtIso: '2026-12-16T00:00:00Z',
+      generatedAtIso: '2026-12-19T00:00:00Z',
     };
 
     const md = renderMarkdownReport(report);
     expect(md).toContain(STICKY_COMMENT_MARKER);
     expect(md).toContain('Budget Gate Exceeded');
+    expect(md).toContain('Total Job Compute');
+    expect(md).toContain('Wall-Clock Duration');
     expect(md).toContain('test \\| macOS'); // escaped pipe
     expect(md).toContain('slow_case');
     expect(md).toContain('hardcoded-sleep');
+  });
+
+  it('shows Test Failures Detected instead of Healthy when failedTests > 0', () => {
+    const report: GuardReport = {
+      ci: { currentRun: null, baseline: null, notes: [] },
+      tests: {
+        filesParsed: ['reports/junit.xml'],
+        totalTests: 10,
+        failedTests: 2,
+        skippedTests: 0,
+        totalDurationMs: 500,
+        slowTestsCount: 0,
+        slowTestThresholdMs: 2000,
+        slowestTests: [
+          { name: 'broken_test', suite: 'auth', durationMs: 50, status: 'failed' },
+        ],
+      },
+      bloat: null,
+      budget: { exceeded: false, violations: [] },
+      generatedAtIso: '2026-12-19T00:00:00Z',
+    };
+
+    const md = renderMarkdownReport(report);
+    expect(md).toContain('❌ Test Failures Detected');
+    expect(md).not.toContain('✅ Healthy');
+    expect(md).toContain('2 test(s) failed');
   });
 });

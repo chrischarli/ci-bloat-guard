@@ -1,0 +1,72 @@
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { describe, expect, it } from 'vitest';
+import { runCli } from '../src/cli';
+
+describe('local CLI', () => {
+  it('scans untracked test files, oversized fixtures, and brace-glob test reports', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ci-bloat-guard-cli-'));
+    try {
+      execFileSync('git', ['init', '-b', 'main'], { cwd: dir, stdio: 'ignore' });
+      execFileSync('git', ['config', 'user.name', 'Test'], { cwd: dir, stdio: 'ignore' });
+      execFileSync('git', ['config', 'user.email', 'test@example.com'], {
+        cwd: dir,
+        stdio: 'ignore',
+      });
+
+      writeFileSync(join(dir, 'README.md'), '# demo\n');
+      execFileSync('git', ['add', 'README.md'], { cwd: dir, stdio: 'ignore' });
+      execFileSync('git', ['commit', '-m', 'init'], { cwd: dir, stdio: 'ignore' });
+
+      // Create an UNTRACKED test file with hardcoded sleep
+      mkdirSync(join(dir, 'tests', '__snapshots__'), { recursive: true });
+      writeFileSync(
+        join(dir, 'tests', 'ai_generated.test.ts'),
+        'it("sleeps", async () => {\n  await page.waitForTimeout(2000);\n});\n'
+      );
+
+      // Create an UNTRACKED oversized snapshot (> 5 KB limit for this test)
+      writeFileSync(join(dir, 'tests', '__snapshots__', 'big.snap'), 'x'.repeat(10 * 1024));
+
+      // Create a JUnit report matched via brace glob
+      mkdirSync(join(dir, 'reports'), { recursive: true });
+      writeFileSync(
+        join(dir, 'reports', 'junit.xml'),
+        '<testsuite name="s"><testcase name="slow_case" time="3.1"/></testsuite>'
+      );
+
+      const res = runCli(
+        [
+          '--base',
+          'HEAD',
+          '--reports',
+          'reports/*.{xml,json}',
+          '--slow-ms',
+          '2000',
+          '--max-fixture-kb',
+          '5',
+          '--max-bloat-findings',
+          '0',
+          '--json',
+        ],
+        dir
+      );
+
+      expect(res.exitCode).toBe(1);
+      expect(res.report?.tests?.slowTestsCount).toBe(1);
+      const rules = new Set(res.report?.bloat?.findings.map((f) => f.ruleId));
+      expect(rules.has('hardcoded-sleep')).toBe(true);
+      expect(rules.has('oversized-fixture')).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('prints help text with exit code 0', () => {
+    const res = runCli(['--help']);
+    expect(res.exitCode).toBe(0);
+    expect(res.output).toContain('ci-bloat-guard (local CLI)');
+  });
+});

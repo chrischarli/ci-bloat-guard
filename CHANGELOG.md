@@ -5,6 +5,24 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-19
+
+### Fixed
+- **Node 24 GitHub Actions runtime**: Updated `action.yml` from `node20` to `node24` (following GitHub Actions' removal of Node 20 runners in September 2026).
+- **Accurate in-progress job exclusion & baseline guarding**: Excluded all incomplete/in-progress jobs in `pull_request` mode regardless of job display name (`job.name` vs `github.job` ID), and skipped misleading partial-run baseline comparisons when sibling jobs have not yet finished.
+- **Exact fixture/snapshot sizes in `workflow_run` mode**: `fetchPrDiffFiles` now queries the GitHub Git Blobs API for modified/added fixture and snapshot files so `oversized-fixture` detects large, binary, or lightly edited fixtures even without a PR checkout.
+- **Failed test status badge**: Reports now display `❌ Test Failures Detected` (with a warning callout) whenever `failedTests > 0`, instead of showing `✅ Healthy`.
+- **Unified diff parsing for `++` / `--` lines**: Fixed `extractAddedLinesFromPatch` and `parseRawUnifiedDiff` so added lines starting with `++` (e.g. `++i;`) inside diff hunks are no longer dropped as file headers.
+- **Fixture vs. test line classification**: Excluded `.snap` and fixture files from `addedTestLines`, `testFilesChanged`, and `test-to-source-ratio` calculations so fixtures are only evaluated by `oversized-fixture`.
+- **Brace glob support**: Added `{a,b}` brace expansion in `testReportParser` and brace-aware input splitting so patterns like `reports/*.{xml,json}` work seamlessly.
+- **Local CLI untracked file scanning**: `ci-bloat-guard` CLI now scans untracked test and fixture files (`git ls-files --others --exclude-standard`) in addition to tracked `git diff` changes.
+- **Package metadata & CLI docs**: Added `files` field to `package.json` and updated README CLI instructions to use working `npx github:chrischarli/ci-bloat-guard` invocation.
+
+### Added
+- **Wall-clock duration vs. Total job compute**: Separately reports end-to-end wall-clock span (`wall-clock-duration-sec` output) alongside summed job compute time (`total-duration-sec`).
+- **Automated release workflow**: Added `.github/workflows/release.yml` to verify builds and maintain floating major tags (`v0`).
+- **Expanded test coverage**: Added unit and integration tests for `src/index.ts`, `src/cli.ts`, and all P0/P1 regression cases.
+
 ## [0.1.0] - 2026-12-16
 
 ### Added

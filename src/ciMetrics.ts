@@ -64,26 +64,54 @@ export interface ActionsApiClient {
   }>;
 }
 
+export interface ComputeRunOptions {
+  excludeIncompleteJobs?: boolean;
+  excludeJobName?: string;
+}
+
 export function computeRunCostSummary(
   runId: number,
   workflowName: string,
   rawJobs: RawWorkflowJob[],
   customRates: Record<string, number> = {},
-  excludeJobName?: string
+  options: ComputeRunOptions = {}
 ): RunCostSummary {
   const jobs: JobMetric[] = [];
   let totalDurationSec = 0;
   let totalBilledMinutes = 0;
   let totalEstimatedCostUsd = 0;
+  let excludedInProgressJobs = 0;
+  let earliestStartMs: number | null = null;
+  let latestEndMs: number | null = null;
 
   for (const job of rawJobs) {
-    if (excludeJobName && job.name === excludeJobName && !job.completed_at) {
+    const isCompleted = job.status === 'completed' && Boolean(job.completed_at);
+
+    if (options.excludeIncompleteJobs && !isCompleted) {
+      if (job.conclusion !== 'skipped') {
+        excludedInProgressJobs += 1;
+      }
+      continue;
+    }
+
+    if (options.excludeJobName && job.name === options.excludeJobName && !job.completed_at) {
+      excludedInProgressJobs += 1;
       continue;
     }
 
     const durationSec = computeJobDurationSeconds(job);
     if (job.conclusion === 'skipped' && durationSec === 0) {
       continue;
+    }
+
+    if (job.started_at) {
+      const startMs = Date.parse(job.started_at);
+      const endMs = job.completed_at ? Date.parse(job.completed_at) : Date.now();
+      if (!Number.isNaN(startMs) && !Number.isNaN(endMs) && endMs >= startMs) {
+        earliestStartMs =
+          earliestStartMs === null ? startMs : Math.min(earliestStartMs, startMs);
+        latestEndMs = latestEndMs === null ? endMs : Math.max(latestEndMs, endMs);
+      }
     }
 
     const billedMinutes = calculateBillableMinutes(durationSec);
@@ -106,14 +134,21 @@ export function computeRunCostSummary(
     });
   }
 
+  const wallClockDurationSec =
+    earliestStartMs !== null && latestEndMs !== null && latestEndMs >= earliestStartMs
+      ? Math.round((latestEndMs - earliestStartMs) / 1000)
+      : 0;
+
   jobs.sort((a, b) => b.durationSec - a.durationSec);
 
   return {
     runId,
     workflowName,
     totalDurationSec,
+    wallClockDurationSec,
     totalBilledMinutes,
     totalEstimatedCostUsd,
+    excludedInProgressJobs,
     jobs,
   };
 }
@@ -146,6 +181,9 @@ export function computeBaselineComparison(
   const avgDurationSec = Math.round(
     baselineRuns.reduce((sum, r) => sum + r.totalDurationSec, 0) / count
   );
+  const avgWallClockSec = Math.round(
+    baselineRuns.reduce((sum, r) => sum + r.wallClockDurationSec, 0) / count
+  );
   const avgBilledMinutes =
     Math.round((baselineRuns.reduce((sum, r) => sum + r.totalBilledMinutes, 0) / count) * 10) /
     10;
@@ -156,8 +194,9 @@ export function computeBaselineComparison(
   const durationDeltaSec = current.totalDurationSec - avgDurationSec;
   const durationDeltaPct =
     avgDurationSec > 0
-      ? Math.round(((durationDeltaSec / avgDurationSec) * 100) * 10) / 10
+      ? Math.round((durationDeltaSec / avgDurationSec) * 100 * 10) / 10
       : 0;
+  const wallClockDeltaSec = current.wallClockDurationSec - avgWallClockSec;
   const billedMinutesDelta =
     Math.round((current.totalBilledMinutes - avgBilledMinutes) * 10) / 10;
   const costDeltaUsd = roundUsd(current.totalEstimatedCostUsd - avgCostUsd);
@@ -166,10 +205,12 @@ export function computeBaselineComparison(
     baseBranch,
     sampleCount: count,
     avgDurationSec,
+    avgWallClockSec,
     avgBilledMinutes,
     avgCostUsd,
     durationDeltaSec,
     durationDeltaPct,
+    wallClockDeltaSec,
     billedMinutesDelta,
     costDeltaUsd,
   };
@@ -184,6 +225,7 @@ export async function analyzeCiRunAndBaseline(options: {
   baselineRunsCount: number;
   workflowNameHint?: string;
   customRates: Record<string, number>;
+  isPullRequestMode?: boolean;
   currentJobName?: string;
 }): Promise<CiAnalysisResult> {
   const notes: string[] = [];
@@ -210,13 +252,24 @@ export async function analyzeCiRunAndBaseline(options: {
       workflowName,
       jobsRes.data.jobs,
       options.customRates,
-      options.currentJobName
+      {
+        excludeIncompleteJobs: Boolean(options.isPullRequestMode),
+        excludeJobName: options.currentJobName,
+      }
     );
 
     if (currentRun.jobs.length === 0) {
       notes.push(
-        'No completed sibling jobs found yet for this workflow run. For full-workflow cost accounting, run ci-bloat-guard in a trailing job (`needs: [...]`) or via `workflow_run`.'
+        `No completed sibling jobs found yet for this workflow run (${currentRun.excludedInProgressJobs} job(s) currently in progress). For full-workflow CI cost & baseline comparison, run ci-bloat-guard in a trailing job (\`needs: [...]\`) or via \`workflow_run\`.`
       );
+      return { currentRun, baseline: null, notes };
+    }
+
+    if (options.isPullRequestMode && currentRun.excludedInProgressJobs > 1) {
+      notes.push(
+        `Skipped base-branch baseline comparison because ${currentRun.excludedInProgressJobs} jobs in this workflow are still in progress; comparing a partial run against completed baseline runs would skew deltas. Use \`needs: [...]\` or \`workflow_run\` for complete comparisons.`
+      );
+      return { currentRun, baseline: null, notes };
     }
 
     const baseBranch = options.baseBranch.trim();
@@ -256,7 +309,8 @@ export async function analyzeCiRunAndBaseline(options: {
         run.id,
         workflowName,
         bJobsRes.data.jobs,
-        options.customRates
+        options.customRates,
+        { excludeIncompleteJobs: true }
       );
       if (summary.jobs.length > 0) {
         baselineSummaries.push(summary);
@@ -267,7 +321,9 @@ export async function analyzeCiRunAndBaseline(options: {
     return { currentRun, baseline, notes };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    notes.push(`CI workflow metrics could not be fetched (${message}). Ensure \`actions: read\` permission is granted.`);
+    notes.push(
+      `CI workflow metrics could not be fetched (${message}). Ensure \`actions: read\` permission is granted.`
+    );
     return { currentRun: null, baseline: null, notes };
   }
 }

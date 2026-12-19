@@ -22,7 +22,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 24
           cache: npm
 
       - name: Install dependencies
@@ -34,17 +34,40 @@ jobs:
       - name: Run tests with JUnit report
         run: npm run test:junit
 
+      - name: Upload JUnit report artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: junit-report
+          path: reports/junit.xml
+          retention-days: 7
+
       - name: Build Action bundle
         run: npm run build
 
       - name: Verify dist/ is up to date
         run: git diff --exit-code dist/
 
-      - name: Dogfood CI Bloat Guard on PR
-        if: github.event_name == 'pull_request'
+  dogfood-guard:
+    name: Dogfood CI Bloat Guard
+    if: always() && github.event_name == 'pull_request'
+    needs: [verify]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download JUnit report artifact
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: junit-report
+          path: reports
+
+      - name: Run CI Bloat Guard on PR
         uses: ./
         with:
-          test-report-paths: 'reports/junit.xml'
+          test-report-paths: 'reports/*.{xml,json}'
           slow-test-threshold-ms: '1000'
           max-bloat-findings: '0'
           fail-on-budget-exceeded: 'false'

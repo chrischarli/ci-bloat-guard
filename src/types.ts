@@ -57,8 +57,10 @@ export interface RunCostSummary {
   runId: number;
   workflowName: string;
   totalDurationSec: number;
+  wallClockDurationSec: number;
   totalBilledMinutes: number;
   totalEstimatedCostUsd: number;
+  excludedInProgressJobs: number;
   jobs: JobMetric[];
 }
 
@@ -66,10 +68,12 @@ export interface BaselineComparison {
   baseBranch: string;
   sampleCount: number;
   avgDurationSec: number;
+  avgWallClockSec: number;
   avgBilledMinutes: number;
   avgCostUsd: number;
   durationDeltaSec: number;
   durationDeltaPct: number;
+  wallClockDeltaSec: number;
   billedMinutesDelta: number;
   costDeltaUsd: number;
 }

@@ -3,12 +3,32 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
+  expandBraces,
   parseJestOrVitestJson,
   parseJunitXml,
   parseTestReports,
+  splitReportPaths,
 } from '../src/testReportParser';
 
 describe('testReportParser', () => {
+  it('splits report path lists without breaking brace expressions', () => {
+    expect(splitReportPaths('reports/*.{xml,json}, coverage/vitest.json\njunit.xml')).toEqual([
+      'reports/*.{xml,json}',
+      'coverage/vitest.json',
+      'junit.xml',
+    ]);
+  });
+
+  it('expands brace globs properly', () => {
+    expect(expandBraces('reports/*.{xml,json}')).toEqual(['reports/*.xml', 'reports/*.json']);
+    expect(expandBraces('{a,b}/{x,y}.xml')).toEqual([
+      'a/x.xml',
+      'a/y.xml',
+      'b/x.xml',
+      'b/y.xml',
+    ]);
+  });
+
   it('parses JUnit XML including nested suites, failures, and skipped cases', () => {
     const xml = `<?xml version="1.0" encoding="UTF-8"?>
 <testsuites name="root">
@@ -63,7 +83,7 @@ describe('testReportParser', () => {
     expect(cases[1].suite).toBe('AuthService');
   });
 
-  it('resolves globs and summarizes slowest tests across multiple files', () => {
+  it('resolves brace globs (*.{xml,json}) and summarizes slowest tests across multiple files', () => {
     const dir = mkdtempSync(join(tmpdir(), 'ci-bloat-guard-reports-'));
     try {
       writeFileSync(
@@ -86,13 +106,14 @@ describe('testReportParser', () => {
       );
 
       const summary = parseTestReports({
-        patterns: ['*.xml', '*.json'],
+        patterns: ['*.{xml,json}'],
         slowTestThresholdMs: 2000,
         topSlowTests: 2,
         cwd: dir,
       });
 
       expect(summary).not.toBeNull();
+      expect(summary?.filesParsed).toHaveLength(2);
       expect(summary?.totalTests).toBe(3);
       expect(summary?.slowTestsCount).toBe(2);
       expect(summary?.slowestTests[0].name).toBe('heavy_db_migration');

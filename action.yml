@@ -85,7 +85,9 @@ inputs:
 
 outputs:
   total-duration-sec:
-    description: 'Total wall-clock sum of analyzed job durations in seconds.'
+    description: 'Sum of analyzed completed job durations in seconds (total compute time).'
+  wall-clock-duration-sec:
+    description: 'End-to-end wall-clock span in seconds from earliest job start to latest job completion.'
   billed-minutes:
     description: 'Total GitHub Actions billable minutes (rounded up per job).'
   estimated-cost-usd:
@@ -104,5 +106,5 @@ outputs:
     description: 'String boolean ("true" or "false") indicating whether any budget gate was exceeded.'
 
 runs:
-  using: 'node20'
+  using: 'node24'
   main: 'dist/index.js'

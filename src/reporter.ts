@@ -50,10 +50,13 @@ export function renderMarkdownReport(report: GuardReport): string {
   const highFindings =
     report.bloat?.findings.filter((f) => f.severity === 'high').length ?? 0;
   const totalFindings = report.bloat?.findings.length ?? 0;
+  const failedTests = report.tests?.failedTests ?? 0;
 
   let statusBadge = '✅ Healthy';
   if (report.budget.exceeded) {
     statusBadge = '🚨 Budget Gate Exceeded';
+  } else if (failedTests > 0) {
+    statusBadge = '❌ Test Failures Detected';
   } else if (highFindings > 0 || (report.tests?.slowTestsCount ?? 0) > 0) {
     statusBadge = '⚠️ Bloat / Slowness Warnings';
   }
@@ -71,15 +74,28 @@ export function renderMarkdownReport(report: GuardReport): string {
     lines.push('');
   }
 
+  // Failed tests callout
+  if (failedTests > 0) {
+    lines.push('> [!WARNING]');
+    lines.push(
+      `> **${failedTests} test(s) failed** in the parsed test report(s). Fix failing tests before evaluating CI speedups.`
+    );
+    lines.push('');
+  }
+
   // Executive KPI Summary Table
   const kpiRows: string[] = [];
-  if (report.ci.currentRun) {
+  if (report.ci.currentRun && report.ci.currentRun.jobs.length > 0) {
     const run = report.ci.currentRun;
     const base = report.ci.baseline;
 
-    const durationDeltaText = base
+    const computeDeltaText = base
       ? `${formatSignedDelta(base.durationDeltaSec, 's')} (${formatSignedDelta(base.durationDeltaPct, '%')}) vs \`${base.baseBranch}\` avg (${formatDurationSec(base.avgDurationSec)}, n=${base.sampleCount})`
-      : 'No base-branch baseline yet';
+      : 'Sum across completed jobs (no baseline yet)';
+
+    const wallClockDeltaText = base
+      ? `${formatSignedDelta(base.wallClockDeltaSec, 's')} vs \`${base.baseBranch}\` avg (${formatDurationSec(base.avgWallClockSec)})`
+      : 'Earliest start to latest completion';
 
     const billedDeltaText = base
       ? `${formatSignedDelta(base.billedMinutesDelta, ' min')} vs avg (${base.avgBilledMinutes} min)`
@@ -90,7 +106,10 @@ export function renderMarkdownReport(report: GuardReport): string {
       : 'Standard runner estimate';
 
     kpiRows.push(
-      `| **CI Duration** | \`${formatDurationSec(run.totalDurationSec)}\` | ${durationDeltaText} |`
+      `| **Total Job Compute** | \`${formatDurationSec(run.totalDurationSec)}\` | ${computeDeltaText} |`
+    );
+    kpiRows.push(
+      `| **Wall-Clock Duration** | \`${formatDurationSec(run.wallClockDurationSec)}\` | ${wallClockDeltaText} |`
     );
     kpiRows.push(
       `| **Billable Minutes** | \`${run.totalBilledMinutes} min\` | ${billedDeltaText} |`
@@ -135,7 +154,7 @@ export function renderMarkdownReport(report: GuardReport): string {
   if (report.ci.currentRun && report.ci.currentRun.jobs.length > 0) {
     lines.push('<details>');
     lines.push(
-      `<summary><strong>Job Breakdown (${report.ci.currentRun.jobs.length} jobs in "${escapeCell(report.ci.currentRun.workflowName)}")</strong></summary>`
+      `<summary><strong>Job Breakdown (${report.ci.currentRun.jobs.length} completed job${report.ci.currentRun.jobs.length === 1 ? '' : 's'} in "${escapeCell(report.ci.currentRun.workflowName)}")</strong></summary>`
     );
     lines.push('');
     lines.push('| Job | Runner | Duration | Billed Min | Est. Cost |');

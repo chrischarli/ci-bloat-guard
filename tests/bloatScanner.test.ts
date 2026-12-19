@@ -7,17 +7,21 @@ import {
 import { PullRequestDiffFile } from '../src/types';
 
 describe('bloatScanner', () => {
-  it('extracts accurate line numbers for added lines from unified diff hunks', () => {
-    const patch = `@@ -10,2 +10,4 @@
+  it('extracts accurate line numbers and preserves added lines starting with ++', () => {
+    const patch = `--- a/tests/counter.test.ts
++++ b/tests/counter.test.ts
+@@ -10,2 +10,5 @@
  const a = 1;
++++i;
 +const b = 2;
 +time.sleep(5)
  const c = 3;`;
 
     const added = extractAddedLinesFromPatch(patch);
     expect(added).toEqual([
-      { lineNumber: 11, content: 'const b = 2;' },
-      { lineNumber: 12, content: 'time.sleep(5)' },
+      { lineNumber: 11, content: '++i;' },
+      { lineNumber: 12, content: 'const b = 2;' },
+      { lineNumber: 13, content: 'time.sleep(5)' },
     ]);
   });
 
@@ -52,7 +56,7 @@ describe('bloatScanner', () => {
     expect(result.findings[1].line).toBe(2);
   });
 
-  it('detects oversized snapshots/fixtures, duplicate AI test blocks, and test-to-source bloat ratio', () => {
+  it('excludes fixture/snapshot lines from addedTestLines while flagging oversized fixtures and duplicate test blocks', () => {
     const files: PullRequestDiffFile[] = [
       {
         filename: 'src/math.ts',
@@ -66,6 +70,13 @@ describe('bloatScanner', () => {
         additions: 500,
         deletions: 0,
         sizeBytes: 180 * 1024, // 180 KB > 100 KB
+      },
+      {
+        filename: 'tests/fixtures/payload.json',
+        status: 'added',
+        additions: 300,
+        deletions: 0,
+        sizeBytes: 20 * 1024, // small fixture, should NOT inflate test line count
       },
       {
         filename: 'tests/math.test.ts',
@@ -94,27 +105,32 @@ describe('bloatScanner', () => {
       minTestLinesForRatio: 150,
     });
 
+    // Fixture/snapshot files must NOT inflate testFilesChanged or addedTestLines
+    expect(result.testFilesChanged).toBe(1);
+    expect(result.addedTestLines).toBe(180);
+
     const ruleIds = new Set(result.findings.map((f) => f.ruleId));
     expect(ruleIds.has('oversized-fixture')).toBe(true);
     expect(ruleIds.has('duplicate-test-block')).toBe(true);
     expect(ruleIds.has('test-to-source-ratio')).toBe(true);
   });
 
-  it('parses raw git unified diffs for local CLI scanning', () => {
+  it('parses raw git unified diffs including ++i lines for local CLI scanning', () => {
     const raw = `diff --git a/tests/test_worker.py b/tests/test_worker.py
 new file mode 100644
 index 0000000..1234567
 --- /dev/null
 +++ b/tests/test_worker.py
-@@ -0,0 +1,3 @@
+@@ -0,0 +1,4 @@
 +import time
++++counter
 +def test_retry():
 +    time.sleep(2)
 `;
     const parsed = parseRawUnifiedDiff(raw);
     expect(parsed).toHaveLength(1);
     expect(parsed[0].filename).toBe('tests/test_worker.py');
-    expect(parsed[0].additions).toBe(3);
+    expect(parsed[0].additions).toBe(4);
 
     const scan = scanPullRequestDiff(parsed, {
       maxFixtureKb: 100,

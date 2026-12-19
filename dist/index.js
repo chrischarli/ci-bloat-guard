@@ -25974,8 +25974,11 @@ var require_fxp = __commonJS({
 // src/index.ts
 var index_exports = {};
 __export(index_exports, {
+  fetchPrDiffFiles: () => fetchPrDiffFiles,
   readConfigFromInputs: () => readConfigFromInputs,
-  run: () => run
+  resolveEventTarget: () => resolveEventTarget,
+  run: () => run,
+  upsertPrComment: () => upsertPrComment
 });
 module.exports = __toCommonJS(index_exports);
 var core = __toESM(require_core());
@@ -26093,18 +26096,37 @@ function roundUsd(value) {
 }
 
 // src/ciMetrics.ts
-function computeRunCostSummary(runId, workflowName, rawJobs, customRates = {}, excludeJobName) {
+function computeRunCostSummary(runId, workflowName, rawJobs, customRates = {}, options = {}) {
   const jobs = [];
   let totalDurationSec = 0;
   let totalBilledMinutes = 0;
   let totalEstimatedCostUsd = 0;
+  let excludedInProgressJobs = 0;
+  let earliestStartMs = null;
+  let latestEndMs = null;
   for (const job of rawJobs) {
-    if (excludeJobName && job.name === excludeJobName && !job.completed_at) {
+    const isCompleted = job.status === "completed" && Boolean(job.completed_at);
+    if (options.excludeIncompleteJobs && !isCompleted) {
+      if (job.conclusion !== "skipped") {
+        excludedInProgressJobs += 1;
+      }
+      continue;
+    }
+    if (options.excludeJobName && job.name === options.excludeJobName && !job.completed_at) {
+      excludedInProgressJobs += 1;
       continue;
     }
     const durationSec = computeJobDurationSeconds(job);
     if (job.conclusion === "skipped" && durationSec === 0) {
       continue;
+    }
+    if (job.started_at) {
+      const startMs = Date.parse(job.started_at);
+      const endMs = job.completed_at ? Date.parse(job.completed_at) : Date.now();
+      if (!Number.isNaN(startMs) && !Number.isNaN(endMs) && endMs >= startMs) {
+        earliestStartMs = earliestStartMs === null ? startMs : Math.min(earliestStartMs, startMs);
+        latestEndMs = latestEndMs === null ? endMs : Math.max(latestEndMs, endMs);
+      }
     }
     const billedMinutes = calculateBillableMinutes(durationSec);
     const { label, ratePerMinUsd } = resolveRunnerRate(job.labels ?? [], customRates);
@@ -26123,13 +26145,16 @@ function computeRunCostSummary(runId, workflowName, rawJobs, customRates = {}, e
       conclusion: job.conclusion
     });
   }
+  const wallClockDurationSec = earliestStartMs !== null && latestEndMs !== null && latestEndMs >= earliestStartMs ? Math.round((latestEndMs - earliestStartMs) / 1e3) : 0;
   jobs.sort((a, b) => b.durationSec - a.durationSec);
   return {
     runId,
     workflowName,
     totalDurationSec,
+    wallClockDurationSec,
     totalBilledMinutes,
     totalEstimatedCostUsd,
+    excludedInProgressJobs,
     jobs
   };
 }
@@ -26155,22 +26180,28 @@ function computeBaselineComparison(current, baselineRuns, baseBranch) {
   const avgDurationSec = Math.round(
     baselineRuns.reduce((sum, r) => sum + r.totalDurationSec, 0) / count
   );
+  const avgWallClockSec = Math.round(
+    baselineRuns.reduce((sum, r) => sum + r.wallClockDurationSec, 0) / count
+  );
   const avgBilledMinutes = Math.round(baselineRuns.reduce((sum, r) => sum + r.totalBilledMinutes, 0) / count * 10) / 10;
   const avgCostUsd = roundUsd(
     baselineRuns.reduce((sum, r) => sum + r.totalEstimatedCostUsd, 0) / count
   );
   const durationDeltaSec = current.totalDurationSec - avgDurationSec;
   const durationDeltaPct = avgDurationSec > 0 ? Math.round(durationDeltaSec / avgDurationSec * 100 * 10) / 10 : 0;
+  const wallClockDeltaSec = current.wallClockDurationSec - avgWallClockSec;
   const billedMinutesDelta = Math.round((current.totalBilledMinutes - avgBilledMinutes) * 10) / 10;
   const costDeltaUsd = roundUsd(current.totalEstimatedCostUsd - avgCostUsd);
   return {
     baseBranch,
     sampleCount: count,
     avgDurationSec,
+    avgWallClockSec,
     avgBilledMinutes,
     avgCostUsd,
     durationDeltaSec,
     durationDeltaPct,
+    wallClockDeltaSec,
     billedMinutesDelta,
     costDeltaUsd
   };
@@ -26196,12 +26227,22 @@ async function analyzeCiRunAndBaseline(options) {
       workflowName,
       jobsRes.data.jobs,
       options.customRates,
-      options.currentJobName
+      {
+        excludeIncompleteJobs: Boolean(options.isPullRequestMode),
+        excludeJobName: options.currentJobName
+      }
     );
     if (currentRun.jobs.length === 0) {
       notes.push(
-        "No completed sibling jobs found yet for this workflow run. For full-workflow cost accounting, run ci-bloat-guard in a trailing job (`needs: [...]`) or via `workflow_run`."
+        `No completed sibling jobs found yet for this workflow run (${currentRun.excludedInProgressJobs} job(s) currently in progress). For full-workflow CI cost & baseline comparison, run ci-bloat-guard in a trailing job (\`needs: [...]\`) or via \`workflow_run\`.`
       );
+      return { currentRun, baseline: null, notes };
+    }
+    if (options.isPullRequestMode && currentRun.excludedInProgressJobs > 1) {
+      notes.push(
+        `Skipped base-branch baseline comparison because ${currentRun.excludedInProgressJobs} jobs in this workflow are still in progress; comparing a partial run against completed baseline runs would skew deltas. Use \`needs: [...]\` or \`workflow_run\` for complete comparisons.`
+      );
+      return { currentRun, baseline: null, notes };
     }
     const baseBranch = options.baseBranch.trim();
     if (!baseBranch || options.baselineRunsCount <= 0) {
@@ -26234,7 +26275,8 @@ async function analyzeCiRunAndBaseline(options) {
         run2.id,
         workflowName,
         bJobsRes.data.jobs,
-        options.customRates
+        options.customRates,
+        { excludeIncompleteJobs: true }
       );
       if (summary2.jobs.length > 0) {
         baselineSummaries.push(summary2);
@@ -26244,7 +26286,9 @@ async function analyzeCiRunAndBaseline(options) {
     return { currentRun, baseline, notes };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    notes.push(`CI workflow metrics could not be fetched (${message}). Ensure \`actions: read\` permission is granted.`);
+    notes.push(
+      `CI workflow metrics could not be fetched (${message}). Ensure \`actions: read\` permission is granted.`
+    );
     return { currentRun: null, baseline: null, notes };
   }
 }
@@ -26265,6 +26309,72 @@ function toArray(val) {
     return [];
   }
   return Array.isArray(val) ? val : [val];
+}
+function splitReportPaths(raw) {
+  const results = [];
+  let current = "";
+  let braceDepth = 0;
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i];
+    if (ch === "{") {
+      braceDepth += 1;
+      current += ch;
+    } else if (ch === "}") {
+      braceDepth = Math.max(0, braceDepth - 1);
+      current += ch;
+    } else if (ch === "\n" || ch === "\r" || ch === "," && braceDepth === 0) {
+      const trimmed = current.trim();
+      if (trimmed) {
+        results.push(trimmed);
+      }
+      current = "";
+    } else {
+      current += ch;
+    }
+  }
+  const tail = current.trim();
+  if (tail) {
+    results.push(tail);
+  }
+  return results;
+}
+function expandBraces(pattern) {
+  const start = pattern.indexOf("{");
+  if (start === -1) {
+    return [pattern];
+  }
+  let depth = 0;
+  let end = -1;
+  const options = [];
+  let optionStart = start + 1;
+  for (let i = start; i < pattern.length; i += 1) {
+    const ch = pattern[i];
+    if (ch === "{") {
+      depth += 1;
+    } else if (ch === "}") {
+      depth -= 1;
+      if (depth === 0) {
+        options.push(pattern.slice(optionStart, i));
+        end = i;
+        break;
+      }
+    } else if (ch === "," && depth === 1) {
+      options.push(pattern.slice(optionStart, i));
+      optionStart = i + 1;
+    }
+  }
+  if (end === -1 || options.length === 0) {
+    return [pattern];
+  }
+  const prefix = pattern.slice(0, start);
+  const suffix = pattern.slice(end + 1);
+  const expanded = [];
+  for (const opt of options) {
+    for (const sub of expandBraces(`${prefix}${opt}${suffix}`)) {
+      expanded.push(sub);
+    }
+  }
+  return expanded;
 }
 function globToRegExp(pattern) {
   const normalized = pattern.replace(/\\/g, "/").replace(/^\.\//, "");
@@ -26318,26 +26428,28 @@ function resolveReportFiles(patterns, cwd = process.cwd()) {
   const resolved = /* @__PURE__ */ new Set();
   let allFilesCache = null;
   for (const rawPattern of patterns) {
-    const pattern = rawPattern.trim();
-    if (!pattern) {
+    const trimmed = rawPattern.trim();
+    if (!trimmed) {
       continue;
     }
-    const hasGlob = /[*?]/.test(pattern);
-    if (!hasGlob) {
-      const fullPath = (0, import_node_path.resolve)(cwd, pattern);
-      if ((0, import_node_fs.existsSync)(fullPath) && (0, import_node_fs.statSync)(fullPath).isFile()) {
-        resolved.add(fullPath);
+    for (const pattern of expandBraces(trimmed)) {
+      const hasGlob = /[*?]/.test(pattern);
+      if (!hasGlob) {
+        const fullPath = (0, import_node_path.resolve)(cwd, pattern);
+        if ((0, import_node_fs.existsSync)(fullPath) && (0, import_node_fs.statSync)(fullPath).isFile()) {
+          resolved.add(fullPath);
+        }
+        continue;
       }
-      continue;
-    }
-    if (!allFilesCache) {
-      allFilesCache = walkFiles(cwd);
-    }
-    const regex = globToRegExp(pattern);
-    for (const filePath of allFilesCache) {
-      const rel = (0, import_node_path.relative)(cwd, filePath).replace(/\\/g, "/");
-      if (regex.test(rel)) {
-        resolved.add(filePath);
+      if (!allFilesCache) {
+        allFilesCache = walkFiles(cwd);
+      }
+      const regex = globToRegExp(pattern);
+      for (const filePath of allFilesCache) {
+        const rel = (0, import_node_path.relative)(cwd, filePath).replace(/\\/g, "/");
+        if (regex.test(rel)) {
+          resolved.add(filePath);
+        }
       }
     }
   }
@@ -26349,7 +26461,9 @@ function parseJunitXml(xmlContent) {
   function extractSuite(suiteNode, parentSuiteName = "") {
     const suiteName = String(suiteNode["@_name"] ?? parentSuiteName ?? "default-suite").trim() || "default-suite";
     const suiteFile = suiteNode["@_file"] ? String(suiteNode["@_file"]) : void 0;
-    for (const tc of toArray(suiteNode.testcase)) {
+    for (const tc of toArray(
+      suiteNode.testcase
+    )) {
       if (!tc || typeof tc !== "object") {
         continue;
       }
@@ -26382,7 +26496,9 @@ function parseJunitXml(xmlContent) {
   }
   if (parsed.testsuites && typeof parsed.testsuites === "object") {
     const root = parsed.testsuites;
-    for (const suite of toArray(root.testsuite)) {
+    for (const suite of toArray(
+      root.testsuite
+    )) {
       if (suite && typeof suite === "object") {
         extractSuite(suite);
       }
@@ -26475,8 +26591,7 @@ var TEST_FILE_PATTERNS = [
   /(^|\/)test_[^/]+\.py$/i,
   /_test\.(py|go|rs|rb)$/i,
   /Test\.(java|kt|scala|cs)$/i,
-  /Tests\.(cs|swift)$/i,
-  /\.snap$/i
+  /Tests\.(cs|swift)$/i
 ];
 var FIXTURE_EXTENSIONS = /* @__PURE__ */ new Set([
   ".snap",
@@ -26555,13 +26670,15 @@ function extractAddedLinesFromPatch(patch) {
   const lines = patch.split(/\r?\n/);
   const added = [];
   let currentNewLine = 0;
+  let inHunk = false;
   for (const line of lines) {
     const hunkMatch = line.match(/^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
     if (hunkMatch) {
       currentNewLine = Number.parseInt(hunkMatch[1], 10);
+      inHunk = true;
       continue;
     }
-    if (line.startsWith("+++") || line.startsWith("---")) {
+    if (!inHunk) {
       continue;
     }
     if (line.startsWith("+")) {
@@ -26571,6 +26688,7 @@ function extractAddedLinesFromPatch(patch) {
       });
       currentNewLine += 1;
     } else if (line.startsWith("-")) {
+    } else if (line.startsWith("\\")) {
     } else if (currentNewLine > 0) {
       currentNewLine += 1;
     }
@@ -26625,12 +26743,12 @@ function scanPullRequestDiff(files, options) {
   let addedSourceLines = 0;
   const duplicateBodyMap = /* @__PURE__ */ new Map();
   for (const file of files) {
-    const isTest = isTestFile(file.filename);
     const isFixture = isFixtureOrSnapshotFile(file.filename);
+    const isTest = !isFixture && isTestFile(file.filename);
     if (isTest) {
       testFilesChanged += 1;
       addedTestLines += file.additions;
-    } else if (isSourceCodeFile(file.filename)) {
+    } else if (!isFixture && isSourceCodeFile(file.filename)) {
       addedSourceLines += file.additions;
     }
     if (isFixture && file.status !== "removed") {
@@ -26827,9 +26945,12 @@ function renderMarkdownReport(report) {
   const lines = [STICKY_COMMENT_MARKER];
   const highFindings = report.bloat?.findings.filter((f) => f.severity === "high").length ?? 0;
   const totalFindings = report.bloat?.findings.length ?? 0;
+  const failedTests = report.tests?.failedTests ?? 0;
   let statusBadge = "\u2705 Healthy";
   if (report.budget.exceeded) {
     statusBadge = "\u{1F6A8} Budget Gate Exceeded";
+  } else if (failedTests > 0) {
+    statusBadge = "\u274C Test Failures Detected";
   } else if (highFindings > 0 || (report.tests?.slowTestsCount ?? 0) > 0) {
     statusBadge = "\u26A0\uFE0F Bloat / Slowness Warnings";
   }
@@ -26843,15 +26964,26 @@ function renderMarkdownReport(report) {
     }
     lines.push("");
   }
+  if (failedTests > 0) {
+    lines.push("> [!WARNING]");
+    lines.push(
+      `> **${failedTests} test(s) failed** in the parsed test report(s). Fix failing tests before evaluating CI speedups.`
+    );
+    lines.push("");
+  }
   const kpiRows = [];
-  if (report.ci.currentRun) {
+  if (report.ci.currentRun && report.ci.currentRun.jobs.length > 0) {
     const run2 = report.ci.currentRun;
     const base = report.ci.baseline;
-    const durationDeltaText = base ? `${formatSignedDelta(base.durationDeltaSec, "s")} (${formatSignedDelta(base.durationDeltaPct, "%")}) vs \`${base.baseBranch}\` avg (${formatDurationSec(base.avgDurationSec)}, n=${base.sampleCount})` : "No base-branch baseline yet";
+    const computeDeltaText = base ? `${formatSignedDelta(base.durationDeltaSec, "s")} (${formatSignedDelta(base.durationDeltaPct, "%")}) vs \`${base.baseBranch}\` avg (${formatDurationSec(base.avgDurationSec)}, n=${base.sampleCount})` : "Sum across completed jobs (no baseline yet)";
+    const wallClockDeltaText = base ? `${formatSignedDelta(base.wallClockDeltaSec, "s")} vs \`${base.baseBranch}\` avg (${formatDurationSec(base.avgWallClockSec)})` : "Earliest start to latest completion";
     const billedDeltaText = base ? `${formatSignedDelta(base.billedMinutesDelta, " min")} vs avg (${base.avgBilledMinutes} min)` : "Rounded up per job";
     const costDeltaText = base ? `${formatUsd(base.costDeltaUsd, true)} vs avg (${formatUsd(base.avgCostUsd)})` : "Standard runner estimate";
     kpiRows.push(
-      `| **CI Duration** | \`${formatDurationSec(run2.totalDurationSec)}\` | ${durationDeltaText} |`
+      `| **Total Job Compute** | \`${formatDurationSec(run2.totalDurationSec)}\` | ${computeDeltaText} |`
+    );
+    kpiRows.push(
+      `| **Wall-Clock Duration** | \`${formatDurationSec(run2.wallClockDurationSec)}\` | ${wallClockDeltaText} |`
     );
     kpiRows.push(
       `| **Billable Minutes** | \`${run2.totalBilledMinutes} min\` | ${billedDeltaText} |`
@@ -26886,7 +27018,7 @@ function renderMarkdownReport(report) {
   if (report.ci.currentRun && report.ci.currentRun.jobs.length > 0) {
     lines.push("<details>");
     lines.push(
-      `<summary><strong>Job Breakdown (${report.ci.currentRun.jobs.length} jobs in "${escapeCell(report.ci.currentRun.workflowName)}")</strong></summary>`
+      `<summary><strong>Job Breakdown (${report.ci.currentRun.jobs.length} completed job${report.ci.currentRun.jobs.length === 1 ? "" : "s"} in "${escapeCell(report.ci.currentRun.workflowName)}")</strong></summary>`
     );
     lines.push("");
     lines.push("| Job | Runner | Duration | Billed Min | Est. Cost |");
@@ -26945,9 +27077,6 @@ function renderMarkdownReport(report) {
 }
 
 // src/index.ts
-function parseListInput(raw) {
-  return raw.split(/[\n,]/).map((item) => item.trim()).filter(Boolean);
-}
 function parseNumberInput(name, defaultValue) {
   const raw = core.getInput(name).trim();
   if (!raw) {
@@ -26977,7 +27106,7 @@ function readConfigFromInputs() {
     workflowName: core.getInput("workflow-name").trim(),
     baseBranch: core.getInput("base-branch").trim(),
     baselineRuns: Math.max(0, Math.floor(parseNumberInput("baseline-runs", 5))),
-    testReportPaths: parseListInput(core.getInput("test-report-paths")),
+    testReportPaths: splitReportPaths(core.getInput("test-report-paths")),
     slowTestThresholdMs: Math.max(1, parseNumberInput("slow-test-threshold-ms", 2e3)),
     topSlowTests: Math.max(1, Math.floor(parseNumberInput("top-slow-tests", 10))),
     enableBloatScan: parseBooleanInput("enable-bloat-scan", true),
@@ -27050,13 +27179,33 @@ async function fetchPrDiffFiles(octokit, owner, repo, prNumber) {
     pull_number: prNumber,
     per_page: 100
   });
-  return rawFiles.map((f) => ({
-    filename: f.filename,
-    status: f.status,
-    additions: f.additions,
-    deletions: f.deletions,
-    patch: f.patch
-  }));
+  const files = [];
+  for (const f of rawFiles) {
+    let sizeBytes;
+    if (f.status !== "removed" && isFixtureOrSnapshotFile(f.filename) && f.sha) {
+      try {
+        const blob = await octokit.rest.git.getBlob({
+          owner,
+          repo,
+          file_sha: f.sha
+        });
+        if (typeof blob.data.size === "number" && blob.data.size >= 0) {
+          sizeBytes = blob.data.size;
+        }
+      } catch (err) {
+        core.debug(`Could not fetch blob size for fixture "${f.filename}": ${String(err)}`);
+      }
+    }
+    files.push({
+      filename: f.filename,
+      status: f.status,
+      additions: f.additions,
+      deletions: f.deletions,
+      patch: f.patch,
+      sizeBytes
+    });
+  }
+  return files;
 }
 async function upsertPrComment(octokit, owner, repo, prNumber, body) {
   const comments = await octokit.paginate(octokit.rest.issues.listComments, {
@@ -27105,6 +27254,7 @@ async function run() {
         baselineRunsCount: config.baselineRuns,
         workflowNameHint: target.workflowNameHint,
         customRates: config.runnerRates,
+        isPullRequestMode: target.effectiveMode === "pull_request",
         currentJobName: target.effectiveMode === "pull_request" ? context.job : void 0
       });
     } else {
@@ -27146,6 +27296,10 @@ async function run() {
     };
     const markdown = renderMarkdownReport(report);
     core.setOutput("total-duration-sec", String(ciResult.currentRun?.totalDurationSec ?? 0));
+    core.setOutput(
+      "wall-clock-duration-sec",
+      String(ciResult.currentRun?.wallClockDurationSec ?? 0)
+    );
     core.setOutput("billed-minutes", String(ciResult.currentRun?.totalBilledMinutes ?? 0));
     core.setOutput(
       "estimated-cost-usd",
@@ -27185,8 +27339,11 @@ if (require.main === module) {
 }
 // Annotate the CommonJS export names for ESM import in node:
 0 && (module.exports = {
+  fetchPrDiffFiles,
   readConfigFromInputs,
-  run
+  resolveEventTarget,
+  run,
+  upsertPrComment
 });
 /*! Bundled license information:
 

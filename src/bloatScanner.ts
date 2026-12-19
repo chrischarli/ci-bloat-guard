@@ -21,7 +21,6 @@ const TEST_FILE_PATTERNS = [
   /_test\.(py|go|rs|rb)$/i,
   /Test\.(java|kt|scala|cs)$/i,
   /Tests\.(cs|swift)$/i,
-  /\.snap$/i,
 ];
 
 const FIXTURE_EXTENSIONS = new Set([
@@ -112,15 +111,17 @@ export function extractAddedLinesFromPatch(patch: string): AddedDiffLine[] {
   const lines = patch.split(/\r?\n/);
   const added: AddedDiffLine[] = [];
   let currentNewLine = 0;
+  let inHunk = false;
 
   for (const line of lines) {
     const hunkMatch = line.match(/^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
     if (hunkMatch) {
       currentNewLine = Number.parseInt(hunkMatch[1], 10);
+      inHunk = true;
       continue;
     }
 
-    if (line.startsWith('+++') || line.startsWith('---')) {
+    if (!inHunk) {
       continue;
     }
 
@@ -132,6 +133,8 @@ export function extractAddedLinesFromPatch(patch: string): AddedDiffLine[] {
       currentNewLine += 1;
     } else if (line.startsWith('-')) {
       // Deletion does not advance new file line number
+    } else if (line.startsWith('\\')) {
+      // "\ No newline at end of file" marker does not advance line count
     } else if (currentNewLine > 0) {
       currentNewLine += 1;
     }
@@ -226,13 +229,13 @@ export function scanPullRequestDiff(
   >();
 
   for (const file of files) {
-    const isTest = isTestFile(file.filename);
     const isFixture = isFixtureOrSnapshotFile(file.filename);
+    const isTest = !isFixture && isTestFile(file.filename);
 
     if (isTest) {
       testFilesChanged += 1;
       addedTestLines += file.additions;
-    } else if (isSourceCodeFile(file.filename)) {
+    } else if (!isFixture && isSourceCodeFile(file.filename)) {
       addedSourceLines += file.additions;
     }
 
@@ -406,10 +409,18 @@ export function parseRawUnifiedDiff(rawDiff: string): PullRequestDiffFile[] {
     let additions = 0;
     let deletions = 0;
     if (patch) {
+      let inHunk = false;
       for (const l of patch.split('\n')) {
-        if (l.startsWith('+') && !l.startsWith('+++')) {
+        if (l.startsWith('@@ ')) {
+          inHunk = true;
+          continue;
+        }
+        if (!inHunk) {
+          continue;
+        }
+        if (l.startsWith('+')) {
           additions += 1;
-        } else if (l.startsWith('-') && !l.startsWith('---')) {
+        } else if (l.startsWith('-')) {
           deletions += 1;
         }
       }

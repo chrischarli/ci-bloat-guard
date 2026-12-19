@@ -9,17 +9,10 @@ import {
 } from './types';
 import { parseRunnerRatesJson } from './pricing';
 import { analyzeCiRunAndBaseline } from './ciMetrics';
-import { parseTestReports } from './testReportParser';
-import { scanPullRequestDiff } from './bloatScanner';
+import { parseTestReports, splitReportPaths } from './testReportParser';
+import { isFixtureOrSnapshotFile, scanPullRequestDiff } from './bloatScanner';
 import { evaluateBudgetGates } from './budget';
 import { renderMarkdownReport, STICKY_COMMENT_MARKER } from './reporter';
-
-function parseListInput(raw: string): string[] {
-  return raw
-    .split(/[\n,]/)
-    .map((item) => item.trim())
-    .filter(Boolean);
-}
 
 function parseNumberInput(name: string, defaultValue: number): number {
   const raw = core.getInput(name).trim();
@@ -53,7 +46,7 @@ export function readConfigFromInputs(): GuardConfig {
     workflowName: core.getInput('workflow-name').trim(),
     baseBranch: core.getInput('base-branch').trim(),
     baselineRuns: Math.max(0, Math.floor(parseNumberInput('baseline-runs', 5))),
-    testReportPaths: parseListInput(core.getInput('test-report-paths')),
+    testReportPaths: splitReportPaths(core.getInput('test-report-paths')),
     slowTestThresholdMs: Math.max(1, parseNumberInput('slow-test-threshold-ms', 2000)),
     topSlowTests: Math.max(1, Math.floor(parseNumberInput('top-slow-tests', 10))),
     enableBloatScan: parseBooleanInput('enable-bloat-scan', true),
@@ -70,7 +63,7 @@ export function readConfigFromInputs(): GuardConfig {
   };
 }
 
-interface ResolvedEventTarget {
+export interface ResolvedEventTarget {
   effectiveMode: 'pull_request' | 'workflow_run';
   targetRunId: number;
   workflowNameHint: string;
@@ -78,7 +71,7 @@ interface ResolvedEventTarget {
   baseBranch: string;
 }
 
-async function resolveEventTarget(
+export async function resolveEventTarget(
   octokit: ReturnType<typeof github.getOctokit>,
   config: GuardConfig
 ): Promise<ResolvedEventTarget> {
@@ -149,7 +142,7 @@ async function resolveEventTarget(
   };
 }
 
-async function fetchPrDiffFiles(
+export async function fetchPrDiffFiles(
   octokit: ReturnType<typeof github.getOctokit>,
   owner: string,
   repo: string,
@@ -162,16 +155,38 @@ async function fetchPrDiffFiles(
     per_page: 100,
   });
 
-  return rawFiles.map((f) => ({
-    filename: f.filename,
-    status: f.status,
-    additions: f.additions,
-    deletions: f.deletions,
-    patch: f.patch,
-  }));
+  const files: PullRequestDiffFile[] = [];
+  for (const f of rawFiles) {
+    let sizeBytes: number | undefined;
+    if (f.status !== 'removed' && isFixtureOrSnapshotFile(f.filename) && f.sha) {
+      try {
+        const blob = await octokit.rest.git.getBlob({
+          owner,
+          repo,
+          file_sha: f.sha,
+        });
+        if (typeof blob.data.size === 'number' && blob.data.size >= 0) {
+          sizeBytes = blob.data.size;
+        }
+      } catch (err) {
+        core.debug(`Could not fetch blob size for fixture "${f.filename}": ${String(err)}`);
+      }
+    }
+
+    files.push({
+      filename: f.filename,
+      status: f.status,
+      additions: f.additions,
+      deletions: f.deletions,
+      patch: f.patch,
+      sizeBytes,
+    });
+  }
+
+  return files;
 }
 
-async function upsertPrComment(
+export async function upsertPrComment(
   octokit: ReturnType<typeof github.getOctokit>,
   owner: string,
   repo: string,
@@ -231,6 +246,7 @@ export async function run(): Promise<void> {
         baselineRunsCount: config.baselineRuns,
         workflowNameHint: target.workflowNameHint,
         customRates: config.runnerRates,
+        isPullRequestMode: target.effectiveMode === 'pull_request',
         currentJobName: target.effectiveMode === 'pull_request' ? context.job : undefined,
       });
     } else {
@@ -282,6 +298,10 @@ export async function run(): Promise<void> {
 
     // Set Action outputs
     core.setOutput('total-duration-sec', String(ciResult.currentRun?.totalDurationSec ?? 0));
+    core.setOutput(
+      'wall-clock-duration-sec',
+      String(ciResult.currentRun?.wallClockDurationSec ?? 0)
+    );
     core.setOutput('billed-minutes', String(ciResult.currentRun?.totalBilledMinutes ?? 0));
     core.setOutput(
       'estimated-cost-usd',

@@ -21,9 +21,15 @@ function makeJob(overrides: Partial<RawWorkflowJob>): RawWorkflowJob {
 }
 
 describe('ciMetrics', () => {
-  it('computes per-job ceiling billing and total run cost', () => {
+  it('computes per-job ceiling billing, total compute, and wall-clock span for parallel jobs', () => {
     const summary = computeRunCostSummary(100, 'CI', [
-      makeJob({ id: 1, name: 'unit', labels: ['ubuntu-latest'] }), // 65s -> 2m -> $0.016
+      makeJob({
+        id: 1,
+        name: 'unit',
+        labels: ['ubuntu-latest'],
+        started_at: '2026-01-01T00:00:00Z',
+        completed_at: '2026-01-01T00:01:05Z', // 65s -> 2m -> $0.016
+      }),
       makeJob({
         id: 2,
         name: 'macos-build',
@@ -42,12 +48,36 @@ describe('ciMetrics', () => {
 
     expect(summary.jobs).toHaveLength(2);
     expect(summary.totalDurationSec).toBe(195);
+    expect(summary.wallClockDurationSec).toBe(130); // parallel overlap: 00:00:00 -> 00:02:10
     expect(summary.totalBilledMinutes).toBe(5);
     expect(summary.totalEstimatedCostUsd).toBe(0.256);
     expect(summary.jobs[0].name).toBe('macos-build');
   });
 
-  it('computes baseline deltas accurately', () => {
+  it('excludes in-progress jobs regardless of job display name when excludeIncompleteJobs is true', () => {
+    const summary = computeRunCostSummary(
+      101,
+      'CI',
+      [
+        makeJob({
+          id: 1,
+          name: 'Typecheck, Test & Bundle', // display name != job_id "verify"
+          status: 'in_progress',
+          conclusion: null,
+          started_at: '2026-01-01T00:00:00Z',
+          completed_at: null,
+        }),
+      ],
+      {},
+      { excludeIncompleteJobs: true, excludeJobName: 'verify' }
+    );
+
+    expect(summary.jobs).toHaveLength(0);
+    expect(summary.totalDurationSec).toBe(0);
+    expect(summary.excludedInProgressJobs).toBe(1);
+  });
+
+  it('computes baseline deltas accurately including wall-clock delta', () => {
     const base1 = computeRunCostSummary(1, 'CI', [
       makeJob({ started_at: '2026-01-01T00:00:00Z', completed_at: '2026-01-01T00:01:40Z' }), // 100s
     ]);
@@ -63,11 +93,57 @@ describe('ciMetrics', () => {
     expect(diff?.avgDurationSec).toBe(100);
     expect(diff?.durationDeltaSec).toBe(50);
     expect(diff?.durationDeltaPct).toBe(50);
+    expect(diff?.wallClockDeltaSec).toBe(50);
     expect(diff?.billedMinutesDelta).toBe(1);
     expect(diff?.costDeltaUsd).toBe(0.008);
   });
 
-  it('analyzes current run and base-branch runs through ActionsApiClient', async () => {
+  it('skips baseline comparison in pull_request mode when no sibling jobs have completed yet', async () => {
+    const mockApi: ActionsApiClient = {
+      async getWorkflowRun() {
+        return { data: { id: 60, name: 'CI', workflow_id: 999, head_branch: 'feat/test' } };
+      },
+      async listJobsForWorkflowRun() {
+        return {
+          data: {
+            jobs: [
+              makeJob({
+                id: 601,
+                name: 'Typecheck, Test & Bundle',
+                status: 'in_progress',
+                conclusion: null,
+                completed_at: null,
+              }),
+            ],
+          },
+        };
+      },
+      async listWorkflowRuns() {
+        throw new Error('should not fetch baseline runs when 0 completed jobs exist');
+      },
+      async listWorkflowRunsForRepo() {
+        return { data: { workflow_runs: [] } };
+      },
+    };
+
+    const result = await analyzeCiRunAndBaseline({
+      actionsApi: mockApi,
+      owner: 'acme',
+      repo: 'demo',
+      targetRunId: 60,
+      baseBranch: 'main',
+      baselineRunsCount: 5,
+      customRates: {},
+      isPullRequestMode: true,
+      currentJobName: 'verify',
+    });
+
+    expect(result.currentRun?.jobs).toHaveLength(0);
+    expect(result.baseline).toBeNull();
+    expect(result.notes[0]).toContain('No completed sibling jobs found yet');
+  });
+
+  it('analyzes completed sibling jobs and base-branch runs through ActionsApiClient', async () => {
     const mockApi: ActionsApiClient = {
       async getWorkflowRun() {
         return { data: { id: 50, name: 'CI', workflow_id: 999, head_branch: 'feat/ai-tests' } };
@@ -79,8 +155,17 @@ describe('ciMetrics', () => {
               jobs: [
                 makeJob({
                   id: 501,
+                  name: 'Typecheck, Test & Bundle',
                   started_at: '2026-01-02T00:00:00Z',
                   completed_at: '2026-01-02T00:03:00Z', // 180s
+                }),
+                makeJob({
+                  id: 502,
+                  name: 'Dogfood CI Bloat Guard',
+                  status: 'in_progress',
+                  conclusion: null,
+                  started_at: '2026-01-02T00:03:01Z',
+                  completed_at: null,
                 }),
               ],
             },
@@ -122,8 +207,11 @@ describe('ciMetrics', () => {
       baseBranch: 'main',
       baselineRunsCount: 5,
       customRates: {},
+      isPullRequestMode: true,
+      currentJobName: 'dogfood-guard',
     });
 
+    expect(result.currentRun?.jobs).toHaveLength(1);
     expect(result.currentRun?.totalDurationSec).toBe(180);
     expect(result.baseline?.sampleCount).toBe(2);
     expect(result.baseline?.durationDeltaPct).toBe(100);

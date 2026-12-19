@@ -9,6 +9,10 @@ var __hasOwnProp = Object.prototype.hasOwnProperty;
 var __commonJS = (cb, mod) => function __require() {
   return mod || (0, cb[__getOwnPropNames(cb)[0]])((mod = { exports: {} }).exports, mod), mod.exports;
 };
+var __export = (target, all) => {
+  for (var name in all)
+    __defProp(target, name, { get: all[name], enumerable: true });
+};
 var __copyProps = (to, from, except, desc) => {
   if (from && typeof from === "object" || typeof from === "function") {
     for (let key of __getOwnPropNames(from))
@@ -25,6 +29,7 @@ var __toESM = (mod, isNodeMode, target) => (target = mod != null ? __create(__ge
   isNodeMode || !mod || !mod.__esModule ? __defProp(target, "default", { value: mod, enumerable: true }) : target,
   mod
 ));
+var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
 
 // node_modules/fast-xml-parser/src/util.js
 var require_util = __commonJS({
@@ -2116,7 +2121,15 @@ var require_fxp = __commonJS({
 });
 
 // src/cli.ts
+var cli_exports = {};
+__export(cli_exports, {
+  collectUntrackedDiffFiles: () => collectUntrackedDiffFiles,
+  runCli: () => runCli
+});
+module.exports = __toCommonJS(cli_exports);
 var import_node_child_process = require("node:child_process");
+var import_node_fs3 = require("node:fs");
+var import_node_path3 = require("node:path");
 
 // src/bloatScanner.ts
 var import_node_fs = require("node:fs");
@@ -2127,8 +2140,7 @@ var TEST_FILE_PATTERNS = [
   /(^|\/)test_[^/]+\.py$/i,
   /_test\.(py|go|rs|rb)$/i,
   /Test\.(java|kt|scala|cs)$/i,
-  /Tests\.(cs|swift)$/i,
-  /\.snap$/i
+  /Tests\.(cs|swift)$/i
 ];
 var FIXTURE_EXTENSIONS = /* @__PURE__ */ new Set([
   ".snap",
@@ -2207,13 +2219,15 @@ function extractAddedLinesFromPatch(patch) {
   const lines = patch.split(/\r?\n/);
   const added = [];
   let currentNewLine = 0;
+  let inHunk = false;
   for (const line of lines) {
     const hunkMatch = line.match(/^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
     if (hunkMatch) {
       currentNewLine = Number.parseInt(hunkMatch[1], 10);
+      inHunk = true;
       continue;
     }
-    if (line.startsWith("+++") || line.startsWith("---")) {
+    if (!inHunk) {
       continue;
     }
     if (line.startsWith("+")) {
@@ -2223,6 +2237,7 @@ function extractAddedLinesFromPatch(patch) {
       });
       currentNewLine += 1;
     } else if (line.startsWith("-")) {
+    } else if (line.startsWith("\\")) {
     } else if (currentNewLine > 0) {
       currentNewLine += 1;
     }
@@ -2277,12 +2292,12 @@ function scanPullRequestDiff(files, options) {
   let addedSourceLines = 0;
   const duplicateBodyMap = /* @__PURE__ */ new Map();
   for (const file of files) {
-    const isTest = isTestFile(file.filename);
     const isFixture = isFixtureOrSnapshotFile(file.filename);
+    const isTest = !isFixture && isTestFile(file.filename);
     if (isTest) {
       testFilesChanged += 1;
       addedTestLines += file.additions;
-    } else if (isSourceCodeFile(file.filename)) {
+    } else if (!isFixture && isSourceCodeFile(file.filename)) {
       addedSourceLines += file.additions;
     }
     if (isFixture && file.status !== "removed") {
@@ -2424,10 +2439,18 @@ function parseRawUnifiedDiff(rawDiff) {
     let additions = 0;
     let deletions = 0;
     if (patch) {
+      let inHunk = false;
       for (const l of patch.split("\n")) {
-        if (l.startsWith("+") && !l.startsWith("+++")) {
+        if (l.startsWith("@@ ")) {
+          inHunk = true;
+          continue;
+        }
+        if (!inHunk) {
+          continue;
+        }
+        if (l.startsWith("+")) {
           additions += 1;
-        } else if (l.startsWith("-") && !l.startsWith("---")) {
+        } else if (l.startsWith("-")) {
           deletions += 1;
         }
       }
@@ -2459,6 +2482,72 @@ function toArray(val) {
     return [];
   }
   return Array.isArray(val) ? val : [val];
+}
+function splitReportPaths(raw) {
+  const results = [];
+  let current = "";
+  let braceDepth = 0;
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i];
+    if (ch === "{") {
+      braceDepth += 1;
+      current += ch;
+    } else if (ch === "}") {
+      braceDepth = Math.max(0, braceDepth - 1);
+      current += ch;
+    } else if (ch === "\n" || ch === "\r" || ch === "," && braceDepth === 0) {
+      const trimmed = current.trim();
+      if (trimmed) {
+        results.push(trimmed);
+      }
+      current = "";
+    } else {
+      current += ch;
+    }
+  }
+  const tail = current.trim();
+  if (tail) {
+    results.push(tail);
+  }
+  return results;
+}
+function expandBraces(pattern) {
+  const start = pattern.indexOf("{");
+  if (start === -1) {
+    return [pattern];
+  }
+  let depth = 0;
+  let end = -1;
+  const options = [];
+  let optionStart = start + 1;
+  for (let i = start; i < pattern.length; i += 1) {
+    const ch = pattern[i];
+    if (ch === "{") {
+      depth += 1;
+    } else if (ch === "}") {
+      depth -= 1;
+      if (depth === 0) {
+        options.push(pattern.slice(optionStart, i));
+        end = i;
+        break;
+      }
+    } else if (ch === "," && depth === 1) {
+      options.push(pattern.slice(optionStart, i));
+      optionStart = i + 1;
+    }
+  }
+  if (end === -1 || options.length === 0) {
+    return [pattern];
+  }
+  const prefix = pattern.slice(0, start);
+  const suffix = pattern.slice(end + 1);
+  const expanded = [];
+  for (const opt of options) {
+    for (const sub of expandBraces(`${prefix}${opt}${suffix}`)) {
+      expanded.push(sub);
+    }
+  }
+  return expanded;
 }
 function globToRegExp(pattern) {
   const normalized = pattern.replace(/\\/g, "/").replace(/^\.\//, "");
@@ -2512,26 +2601,28 @@ function resolveReportFiles(patterns, cwd = process.cwd()) {
   const resolved = /* @__PURE__ */ new Set();
   let allFilesCache = null;
   for (const rawPattern of patterns) {
-    const pattern = rawPattern.trim();
-    if (!pattern) {
+    const trimmed = rawPattern.trim();
+    if (!trimmed) {
       continue;
     }
-    const hasGlob = /[*?]/.test(pattern);
-    if (!hasGlob) {
-      const fullPath = (0, import_node_path2.resolve)(cwd, pattern);
-      if ((0, import_node_fs2.existsSync)(fullPath) && (0, import_node_fs2.statSync)(fullPath).isFile()) {
-        resolved.add(fullPath);
+    for (const pattern of expandBraces(trimmed)) {
+      const hasGlob = /[*?]/.test(pattern);
+      if (!hasGlob) {
+        const fullPath = (0, import_node_path2.resolve)(cwd, pattern);
+        if ((0, import_node_fs2.existsSync)(fullPath) && (0, import_node_fs2.statSync)(fullPath).isFile()) {
+          resolved.add(fullPath);
+        }
+        continue;
       }
-      continue;
-    }
-    if (!allFilesCache) {
-      allFilesCache = walkFiles(cwd);
-    }
-    const regex = globToRegExp(pattern);
-    for (const filePath of allFilesCache) {
-      const rel = (0, import_node_path2.relative)(cwd, filePath).replace(/\\/g, "/");
-      if (regex.test(rel)) {
-        resolved.add(filePath);
+      if (!allFilesCache) {
+        allFilesCache = walkFiles(cwd);
+      }
+      const regex = globToRegExp(pattern);
+      for (const filePath of allFilesCache) {
+        const rel = (0, import_node_path2.relative)(cwd, filePath).replace(/\\/g, "/");
+        if (regex.test(rel)) {
+          resolved.add(filePath);
+        }
       }
     }
   }
@@ -2543,7 +2634,9 @@ function parseJunitXml(xmlContent) {
   function extractSuite(suiteNode, parentSuiteName = "") {
     const suiteName = String(suiteNode["@_name"] ?? parentSuiteName ?? "default-suite").trim() || "default-suite";
     const suiteFile = suiteNode["@_file"] ? String(suiteNode["@_file"]) : void 0;
-    for (const tc of toArray(suiteNode.testcase)) {
+    for (const tc of toArray(
+      suiteNode.testcase
+    )) {
       if (!tc || typeof tc !== "object") {
         continue;
       }
@@ -2576,7 +2669,9 @@ function parseJunitXml(xmlContent) {
   }
   if (parsed.testsuites && typeof parsed.testsuites === "object") {
     const root = parsed.testsuites;
-    for (const suite of toArray(root.testsuite)) {
+    for (const suite of toArray(
+      root.testsuite
+    )) {
       if (suite && typeof suite === "object") {
         extractSuite(suite);
       }
@@ -2732,9 +2827,12 @@ function renderMarkdownReport(report) {
   const lines = [STICKY_COMMENT_MARKER];
   const highFindings = report.bloat?.findings.filter((f) => f.severity === "high").length ?? 0;
   const totalFindings = report.bloat?.findings.length ?? 0;
+  const failedTests = report.tests?.failedTests ?? 0;
   let statusBadge = "\u2705 Healthy";
   if (report.budget.exceeded) {
     statusBadge = "\u{1F6A8} Budget Gate Exceeded";
+  } else if (failedTests > 0) {
+    statusBadge = "\u274C Test Failures Detected";
   } else if (highFindings > 0 || (report.tests?.slowTestsCount ?? 0) > 0) {
     statusBadge = "\u26A0\uFE0F Bloat / Slowness Warnings";
   }
@@ -2748,15 +2846,26 @@ function renderMarkdownReport(report) {
     }
     lines.push("");
   }
+  if (failedTests > 0) {
+    lines.push("> [!WARNING]");
+    lines.push(
+      `> **${failedTests} test(s) failed** in the parsed test report(s). Fix failing tests before evaluating CI speedups.`
+    );
+    lines.push("");
+  }
   const kpiRows = [];
-  if (report.ci.currentRun) {
+  if (report.ci.currentRun && report.ci.currentRun.jobs.length > 0) {
     const run = report.ci.currentRun;
     const base = report.ci.baseline;
-    const durationDeltaText = base ? `${formatSignedDelta(base.durationDeltaSec, "s")} (${formatSignedDelta(base.durationDeltaPct, "%")}) vs \`${base.baseBranch}\` avg (${formatDurationSec(base.avgDurationSec)}, n=${base.sampleCount})` : "No base-branch baseline yet";
+    const computeDeltaText = base ? `${formatSignedDelta(base.durationDeltaSec, "s")} (${formatSignedDelta(base.durationDeltaPct, "%")}) vs \`${base.baseBranch}\` avg (${formatDurationSec(base.avgDurationSec)}, n=${base.sampleCount})` : "Sum across completed jobs (no baseline yet)";
+    const wallClockDeltaText = base ? `${formatSignedDelta(base.wallClockDeltaSec, "s")} vs \`${base.baseBranch}\` avg (${formatDurationSec(base.avgWallClockSec)})` : "Earliest start to latest completion";
     const billedDeltaText = base ? `${formatSignedDelta(base.billedMinutesDelta, " min")} vs avg (${base.avgBilledMinutes} min)` : "Rounded up per job";
     const costDeltaText = base ? `${formatUsd(base.costDeltaUsd, true)} vs avg (${formatUsd(base.avgCostUsd)})` : "Standard runner estimate";
     kpiRows.push(
-      `| **CI Duration** | \`${formatDurationSec(run.totalDurationSec)}\` | ${durationDeltaText} |`
+      `| **Total Job Compute** | \`${formatDurationSec(run.totalDurationSec)}\` | ${computeDeltaText} |`
+    );
+    kpiRows.push(
+      `| **Wall-Clock Duration** | \`${formatDurationSec(run.wallClockDurationSec)}\` | ${wallClockDeltaText} |`
     );
     kpiRows.push(
       `| **Billable Minutes** | \`${run.totalBilledMinutes} min\` | ${billedDeltaText} |`
@@ -2791,7 +2900,7 @@ function renderMarkdownReport(report) {
   if (report.ci.currentRun && report.ci.currentRun.jobs.length > 0) {
     lines.push("<details>");
     lines.push(
-      `<summary><strong>Job Breakdown (${report.ci.currentRun.jobs.length} jobs in "${escapeCell(report.ci.currentRun.workflowName)}")</strong></summary>`
+      `<summary><strong>Job Breakdown (${report.ci.currentRun.jobs.length} completed job${report.ci.currentRun.jobs.length === 1 ? "" : "s"} in "${escapeCell(report.ci.currentRun.workflowName)}")</strong></summary>`
     );
     lines.push("");
     lines.push("| Job | Runner | Duration | Billed Min | Est. Cost |");
@@ -2850,6 +2959,7 @@ function renderMarkdownReport(report) {
 }
 
 // src/cli.ts
+var MAX_TEXT_READ_BYTES = 2 * 1024 * 1024;
 function getArgValue(args, flag) {
   const idx = args.indexOf(flag);
   if (idx >= 0 && idx + 1 < args.length) {
@@ -2860,8 +2970,8 @@ function getArgValue(args, flag) {
 function hasFlag(args, flag) {
   return args.includes(flag);
 }
-function printHelp() {
-  console.log(`ci-bloat-guard (local CLI)
+function printHelp(stdout) {
+  stdout(`ci-bloat-guard (local CLI)
 
 Usage:
   ci-bloat-guard [options]
@@ -2876,41 +2986,102 @@ Options:
   --help                       Show this help message
 `);
 }
-function runCli() {
-  const args = process.argv.slice(2);
-  if (hasFlag(args, "--help") || hasFlag(args, "-h")) {
-    printHelp();
-    return;
+function collectUntrackedDiffFiles(cwd) {
+  let rawList = "";
+  try {
+    rawList = (0, import_node_child_process.execFileSync)("git", ["ls-files", "--others", "--exclude-standard"], {
+      cwd,
+      encoding: "utf8",
+      maxBuffer: 10 * 1024 * 1024,
+      stdio: ["ignore", "pipe", "pipe"]
+    });
+  } catch {
+    return [];
   }
-  const baseRef = getArgValue(args, "--base") ?? "HEAD";
-  const reportsArg = getArgValue(args, "--reports") ?? "";
-  const slowMs = Number(getArgValue(args, "--slow-ms") ?? "2000");
-  const maxFixtureKb = Number(getArgValue(args, "--max-fixture-kb") ?? "100");
-  const maxBloatFindings = Number(getArgValue(args, "--max-bloat-findings") ?? "-1");
-  const asJson = hasFlag(args, "--json");
+  const untrackedPaths = rawList.split(/\r?\n/).map((p) => p.trim()).filter(Boolean);
+  const files = [];
+  for (const relPath of untrackedPaths) {
+    const absPath = (0, import_node_path3.resolve)(cwd, relPath);
+    if (!(0, import_node_fs3.existsSync)(absPath)) {
+      continue;
+    }
+    const stats = (0, import_node_fs3.statSync)(absPath);
+    if (!stats.isFile()) {
+      continue;
+    }
+    const isFixture = isFixtureOrSnapshotFile(relPath);
+    const isTest = !isFixture && isTestFile(relPath);
+    const isSource = !isFixture && !isTest && isSourceCodeFile(relPath);
+    let patch;
+    let additions = 0;
+    if ((isTest || isSource) && stats.size <= MAX_TEXT_READ_BYTES) {
+      const content = (0, import_node_fs3.readFileSync)(absPath, "utf8");
+      if (!content.includes("\0")) {
+        const lines = content.split(/\r?\n/);
+        additions = lines.length;
+        if (isTest) {
+          patch = `@@ -0,0 +1,${lines.length} @@
+${lines.map((l) => `+${l}`).join("\n")}`;
+        }
+      }
+    }
+    files.push({
+      filename: relPath,
+      status: "added",
+      additions,
+      deletions: 0,
+      patch,
+      sizeBytes: stats.size
+    });
+  }
+  return files;
+}
+function runCli(argv = process.argv.slice(2), cwd = process.cwd()) {
+  let capturedOutput = "";
+  const capture = (msg) => {
+    capturedOutput += capturedOutput ? `
+${msg}` : msg;
+  };
+  if (hasFlag(argv, "--help") || hasFlag(argv, "-h")) {
+    printHelp(capture);
+    return { exitCode: 0, output: capturedOutput };
+  }
+  const baseRef = getArgValue(argv, "--base") ?? "HEAD";
+  const reportsArg = getArgValue(argv, "--reports") ?? "";
+  const slowMs = Number(getArgValue(argv, "--slow-ms") ?? "2000");
+  const maxFixtureKb = Number(getArgValue(argv, "--max-fixture-kb") ?? "100");
+  const maxBloatFindings = Number(getArgValue(argv, "--max-bloat-findings") ?? "-1");
+  const asJson = hasFlag(argv, "--json");
   let rawDiff = "";
-  let diffNote = `Local CLI mode: scanned git diff against \`${baseRef}\`.`;
+  let diffNote = `Local CLI mode: scanned git diff against \`${baseRef}\` plus untracked files.`;
   try {
     rawDiff = (0, import_node_child_process.execFileSync)("git", ["diff", "--unified=3", baseRef], {
+      cwd,
       encoding: "utf8",
       maxBuffer: 25 * 1024 * 1024,
       stdio: ["ignore", "pipe", "pipe"]
     });
   } catch {
-    diffNote = `Local CLI mode: skipped git diff (ref \`${baseRef}\` not found yet).`;
+    diffNote = `Local CLI mode: skipped git diff (ref \`${baseRef}\` not found yet); scanned untracked files.`;
   }
-  const diffFiles = parseRawUnifiedDiff(rawDiff);
+  const trackedFiles = parseRawUnifiedDiff(rawDiff);
+  const trackedSet = new Set(trackedFiles.map((f) => f.filename));
+  const untrackedFiles = collectUntrackedDiffFiles(cwd).filter(
+    (f) => !trackedSet.has(f.filename)
+  );
+  const diffFiles = [...trackedFiles, ...untrackedFiles];
   const bloat = scanPullRequestDiff(diffFiles, {
     maxFixtureKb: Number.isFinite(maxFixtureKb) ? maxFixtureKb : 100,
     maxTestToSrcRatio: 5,
     minTestLinesForRatio: 150,
-    cwd: process.cwd()
+    cwd
   });
-  const reportPatterns = reportsArg.split(",").map((s) => s.trim()).filter(Boolean);
+  const reportPatterns = splitReportPaths(reportsArg);
   const tests = reportPatterns.length > 0 ? parseTestReports({
     patterns: reportPatterns,
     slowTestThresholdMs: Number.isFinite(slowMs) ? slowMs : 2e3,
-    topSlowTests: 10
+    topSlowTests: 10,
+    cwd
   }) : null;
   const ci = {
     currentRun: null,
@@ -2930,12 +3101,27 @@ function runCli() {
     generatedAtIso: (/* @__PURE__ */ new Date()).toISOString()
   };
   if (asJson) {
-    console.log(JSON.stringify(report, null, 2));
+    capture(JSON.stringify(report, null, 2));
   } else {
-    console.log(renderMarkdownReport(report));
+    capture(renderMarkdownReport(report));
   }
-  if (budget.exceeded) {
-    process.exitCode = 1;
+  return {
+    exitCode: budget.exceeded ? 1 : 0,
+    output: capturedOutput,
+    report
+  };
+}
+if (require.main === module) {
+  const result = runCli(process.argv.slice(2), process.cwd());
+  if (result.output) {
+    console.log(result.output);
+  }
+  if (result.exitCode !== 0) {
+    process.exitCode = result.exitCode;
   }
 }
-runCli();
+// Annotate the CommonJS export names for ESM import in node:
+0 && (module.exports = {
+  collectUntrackedDiffFiles,
+  runCli
+});

@@ -1,9 +1,19 @@
 import { execFileSync } from 'node:child_process';
-import { parseRawUnifiedDiff, scanPullRequestDiff } from './bloatScanner';
-import { parseTestReports } from './testReportParser';
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import { resolve } from 'node:path';
+import {
+  isFixtureOrSnapshotFile,
+  isSourceCodeFile,
+  isTestFile,
+  parseRawUnifiedDiff,
+  scanPullRequestDiff,
+} from './bloatScanner';
+import { parseTestReports, splitReportPaths } from './testReportParser';
 import { evaluateBudgetGates } from './budget';
 import { renderMarkdownReport } from './reporter';
-import { GuardReport } from './types';
+import { GuardReport, PullRequestDiffFile } from './types';
+
+const MAX_TEXT_READ_BYTES = 2 * 1024 * 1024; // 2 MB cap for reading untracked text files
 
 function getArgValue(args: string[], flag: string): string | undefined {
   const idx = args.indexOf(flag);
@@ -17,8 +27,8 @@ function hasFlag(args: string[], flag: string): boolean {
   return args.includes(flag);
 }
 
-function printHelp(): void {
-  console.log(`ci-bloat-guard (local CLI)
+function printHelp(stdout: (msg: string) => void): void {
+  stdout(`ci-bloat-guard (local CLI)
 
 Usage:
   ci-bloat-guard [options]
@@ -34,44 +44,121 @@ Options:
 `);
 }
 
-function runCli(): void {
-  const args = process.argv.slice(2);
-  if (hasFlag(args, '--help') || hasFlag(args, '-h')) {
-    printHelp();
-    return;
+export function collectUntrackedDiffFiles(cwd: string): PullRequestDiffFile[] {
+  let rawList = '';
+  try {
+    rawList = execFileSync('git', ['ls-files', '--others', '--exclude-standard'], {
+      cwd,
+      encoding: 'utf8',
+      maxBuffer: 10 * 1024 * 1024,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+  } catch {
+    return [];
   }
 
-  const baseRef = getArgValue(args, '--base') ?? 'HEAD';
-  const reportsArg = getArgValue(args, '--reports') ?? '';
-  const slowMs = Number(getArgValue(args, '--slow-ms') ?? '2000');
-  const maxFixtureKb = Number(getArgValue(args, '--max-fixture-kb') ?? '100');
-  const maxBloatFindings = Number(getArgValue(args, '--max-bloat-findings') ?? '-1');
-  const asJson = hasFlag(args, '--json');
+  const untrackedPaths = rawList
+    .split(/\r?\n/)
+    .map((p) => p.trim())
+    .filter(Boolean);
+
+  const files: PullRequestDiffFile[] = [];
+  for (const relPath of untrackedPaths) {
+    const absPath = resolve(cwd, relPath);
+    if (!existsSync(absPath)) {
+      continue;
+    }
+    const stats = statSync(absPath);
+    if (!stats.isFile()) {
+      continue;
+    }
+
+    const isFixture = isFixtureOrSnapshotFile(relPath);
+    const isTest = !isFixture && isTestFile(relPath);
+    const isSource = !isFixture && !isTest && isSourceCodeFile(relPath);
+
+    let patch: string | undefined;
+    let additions = 0;
+
+    if ((isTest || isSource) && stats.size <= MAX_TEXT_READ_BYTES) {
+      const content = readFileSync(absPath, 'utf8');
+      if (!content.includes('\u0000')) {
+        const lines = content.split(/\r?\n/);
+        additions = lines.length;
+        if (isTest) {
+          patch = `@@ -0,0 +1,${lines.length} @@\n${lines.map((l) => `+${l}`).join('\n')}`;
+        }
+      }
+    }
+
+    files.push({
+      filename: relPath,
+      status: 'added',
+      additions,
+      deletions: 0,
+      patch,
+      sizeBytes: stats.size,
+    });
+  }
+
+  return files;
+}
+
+export interface CliExecutionResult {
+  exitCode: number;
+  output: string;
+  report?: GuardReport;
+}
+
+export function runCli(
+  argv: string[] = process.argv.slice(2),
+  cwd: string = process.cwd()
+): CliExecutionResult {
+  let capturedOutput = '';
+  const capture = (msg: string): void => {
+    capturedOutput += capturedOutput ? `\n${msg}` : msg;
+  };
+
+  if (hasFlag(argv, '--help') || hasFlag(argv, '-h')) {
+    printHelp(capture);
+    return { exitCode: 0, output: capturedOutput };
+  }
+
+  const baseRef = getArgValue(argv, '--base') ?? 'HEAD';
+  const reportsArg = getArgValue(argv, '--reports') ?? '';
+  const slowMs = Number(getArgValue(argv, '--slow-ms') ?? '2000');
+  const maxFixtureKb = Number(getArgValue(argv, '--max-fixture-kb') ?? '100');
+  const maxBloatFindings = Number(getArgValue(argv, '--max-bloat-findings') ?? '-1');
+  const asJson = hasFlag(argv, '--json');
 
   let rawDiff = '';
-  let diffNote = `Local CLI mode: scanned git diff against \`${baseRef}\`.`;
+  let diffNote = `Local CLI mode: scanned git diff against \`${baseRef}\` plus untracked files.`;
   try {
     rawDiff = execFileSync('git', ['diff', '--unified=3', baseRef], {
+      cwd,
       encoding: 'utf8',
       maxBuffer: 25 * 1024 * 1024,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
   } catch {
-    diffNote = `Local CLI mode: skipped git diff (ref \`${baseRef}\` not found yet).`;
+    diffNote = `Local CLI mode: skipped git diff (ref \`${baseRef}\` not found yet); scanned untracked files.`;
   }
 
-  const diffFiles = parseRawUnifiedDiff(rawDiff);
+  const trackedFiles = parseRawUnifiedDiff(rawDiff);
+  const trackedSet = new Set(trackedFiles.map((f) => f.filename));
+  const untrackedFiles = collectUntrackedDiffFiles(cwd).filter(
+    (f) => !trackedSet.has(f.filename)
+  );
+  const diffFiles = [...trackedFiles, ...untrackedFiles];
+
   const bloat = scanPullRequestDiff(diffFiles, {
     maxFixtureKb: Number.isFinite(maxFixtureKb) ? maxFixtureKb : 100,
     maxTestToSrcRatio: 5,
     minTestLinesForRatio: 150,
-    cwd: process.cwd(),
+    cwd,
   });
 
-  const reportPatterns = reportsArg
-    .split(',')
-    .map((s) => s.trim())
-    .filter(Boolean);
+  const reportPatterns = splitReportPaths(reportsArg);
 
   const tests =
     reportPatterns.length > 0
@@ -79,6 +166,7 @@ function runCli(): void {
           patterns: reportPatterns,
           slowTestThresholdMs: Number.isFinite(slowMs) ? slowMs : 2000,
           topSlowTests: 10,
+          cwd,
         })
       : null;
 
@@ -103,14 +191,24 @@ function runCli(): void {
   };
 
   if (asJson) {
-    console.log(JSON.stringify(report, null, 2));
+    capture(JSON.stringify(report, null, 2));
   } else {
-    console.log(renderMarkdownReport(report));
+    capture(renderMarkdownReport(report));
   }
 
-  if (budget.exceeded) {
-    process.exitCode = 1;
-  }
+  return {
+    exitCode: budget.exceeded ? 1 : 0,
+    output: capturedOutput,
+    report,
+  };
 }
 
-runCli();
+if (require.main === module) {
+  const result = runCli(process.argv.slice(2), process.cwd());
+  if (result.output) {
+    console.log(result.output);
+  }
+  if (result.exitCode !== 0) {
+    process.exitCode = result.exitCode;
+  }
+}

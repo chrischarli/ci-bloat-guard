@@ -18,6 +18,90 @@ function toArray<T>(val: T | T[] | undefined | null): T[] {
   return Array.isArray(val) ? val : [val];
 }
 
+/**
+ * Splits a comma/newline-separated list of paths/globs without splitting
+ * commas inside brace expressions like `reports/*.{xml,json}`.
+ */
+export function splitReportPaths(raw: string): string[] {
+  const results: string[] = [];
+  let current = '';
+  let braceDepth = 0;
+
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i];
+    if (ch === '{') {
+      braceDepth += 1;
+      current += ch;
+    } else if (ch === '}') {
+      braceDepth = Math.max(0, braceDepth - 1);
+      current += ch;
+    } else if (ch === '\n' || ch === '\r' || (ch === ',' && braceDepth === 0)) {
+      const trimmed = current.trim();
+      if (trimmed) {
+        results.push(trimmed);
+      }
+      current = '';
+    } else {
+      current += ch;
+    }
+  }
+
+  const tail = current.trim();
+  if (tail) {
+    results.push(tail);
+  }
+  return results;
+}
+
+/**
+ * Expands glob brace expressions such as `reports/*.{xml,json}` into
+ * `['reports/*.xml', 'reports/*.json']`.
+ */
+export function expandBraces(pattern: string): string[] {
+  const start = pattern.indexOf('{');
+  if (start === -1) {
+    return [pattern];
+  }
+
+  let depth = 0;
+  let end = -1;
+  const options: string[] = [];
+  let optionStart = start + 1;
+
+  for (let i = start; i < pattern.length; i += 1) {
+    const ch = pattern[i];
+    if (ch === '{') {
+      depth += 1;
+    } else if (ch === '}') {
+      depth -= 1;
+      if (depth === 0) {
+        options.push(pattern.slice(optionStart, i));
+        end = i;
+        break;
+      }
+    } else if (ch === ',' && depth === 1) {
+      options.push(pattern.slice(optionStart, i));
+      optionStart = i + 1;
+    }
+  }
+
+  if (end === -1 || options.length === 0) {
+    return [pattern];
+  }
+
+  const prefix = pattern.slice(0, start);
+  const suffix = pattern.slice(end + 1);
+  const expanded: string[] = [];
+
+  for (const opt of options) {
+    for (const sub of expandBraces(`${prefix}${opt}${suffix}`)) {
+      expanded.push(sub);
+    }
+  }
+
+  return expanded;
+}
+
 function globToRegExp(pattern: string): RegExp {
   const normalized = pattern.replace(/\\/g, '/').replace(/^\.\//, '');
   let regexStr = '^';
@@ -73,29 +157,31 @@ export function resolveReportFiles(patterns: string[], cwd: string = process.cwd
   let allFilesCache: string[] | null = null;
 
   for (const rawPattern of patterns) {
-    const pattern = rawPattern.trim();
-    if (!pattern) {
+    const trimmed = rawPattern.trim();
+    if (!trimmed) {
       continue;
     }
 
-    const hasGlob = /[*?]/.test(pattern);
-    if (!hasGlob) {
-      const fullPath = resolve(cwd, pattern);
-      if (existsSync(fullPath) && statSync(fullPath).isFile()) {
-        resolved.add(fullPath);
+    for (const pattern of expandBraces(trimmed)) {
+      const hasGlob = /[*?]/.test(pattern);
+      if (!hasGlob) {
+        const fullPath = resolve(cwd, pattern);
+        if (existsSync(fullPath) && statSync(fullPath).isFile()) {
+          resolved.add(fullPath);
+        }
+        continue;
       }
-      continue;
-    }
 
-    if (!allFilesCache) {
-      allFilesCache = walkFiles(cwd);
-    }
+      if (!allFilesCache) {
+        allFilesCache = walkFiles(cwd);
+      }
 
-    const regex = globToRegExp(pattern);
-    for (const filePath of allFilesCache) {
-      const rel = relative(cwd, filePath).replace(/\\/g, '/');
-      if (regex.test(rel)) {
-        resolved.add(filePath);
+      const regex = globToRegExp(pattern);
+      for (const filePath of allFilesCache) {
+        const rel = relative(cwd, filePath).replace(/\\/g, '/');
+        if (regex.test(rel)) {
+          resolved.add(filePath);
+        }
       }
     }
   }
@@ -112,7 +198,9 @@ export function parseJunitXml(xmlContent: string): TestCaseMetric[] {
       String(suiteNode['@_name'] ?? parentSuiteName ?? 'default-suite').trim() || 'default-suite';
     const suiteFile = suiteNode['@_file'] ? String(suiteNode['@_file']) : undefined;
 
-    for (const tc of toArray(suiteNode.testcase as Record<string, unknown> | Record<string, unknown>[])) {
+    for (const tc of toArray(
+      suiteNode.testcase as Record<string, unknown> | Record<string, unknown>[]
+    )) {
       if (!tc || typeof tc !== 'object') {
         continue;
       }
@@ -120,7 +208,8 @@ export function parseJunitXml(xmlContent: string): TestCaseMetric[] {
       const className = tc['@_classname'] ? String(tc['@_classname']) : suiteName;
       const file = tc['@_file'] ? String(tc['@_file']) : suiteFile;
       const timeSec = Number.parseFloat(String(tc['@_time'] ?? '0'));
-      const durationMs = Number.isFinite(timeSec) && timeSec >= 0 ? Math.round(timeSec * 1000) : 0;
+      const durationMs =
+        Number.isFinite(timeSec) && timeSec >= 0 ? Math.round(timeSec * 1000) : 0;
 
       let status: 'passed' | 'failed' | 'skipped' = 'passed';
       if ('failure' in tc || 'error' in tc) {
@@ -149,7 +238,9 @@ export function parseJunitXml(xmlContent: string): TestCaseMetric[] {
 
   if (parsed.testsuites && typeof parsed.testsuites === 'object') {
     const root = parsed.testsuites as Record<string, unknown>;
-    for (const suite of toArray(root.testsuite as Record<string, unknown> | Record<string, unknown>[])) {
+    for (const suite of toArray(
+      root.testsuite as Record<string, unknown> | Record<string, unknown>[]
+    )) {
       if (suite && typeof suite === 'object') {
         extractSuite(suite);
       }
