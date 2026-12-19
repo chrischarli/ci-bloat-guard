@@ -142,6 +142,85 @@ export async function resolveEventTarget(
   };
 }
 
+const GRAPHQL_BLOB_BATCH_SIZE = 50;
+const HEX_SHA_REGEX = /^[0-9a-f]{40}$/i;
+
+export async function fetchBlobSizesBatch(
+  octokit: ReturnType<typeof github.getOctokit>,
+  owner: string,
+  repo: string,
+  shas: string[]
+): Promise<Map<string, number>> {
+  const sizes = new Map<string, number>();
+  const uniqueShas = Array.from(new Set(shas.filter((s) => HEX_SHA_REGEX.test(s))));
+  if (uniqueShas.length === 0) {
+    return sizes;
+  }
+
+  // Prefer batched GitHub GraphQL byteSize lookup (no base64 content download)
+  if (typeof octokit.graphql === 'function') {
+    let graphqlSucceeded = true;
+    for (let offset = 0; offset < uniqueShas.length; offset += GRAPHQL_BLOB_BATCH_SIZE) {
+      const batch = uniqueShas.slice(offset, offset + GRAPHQL_BLOB_BATCH_SIZE);
+      const varDecls = batch.map((_, idx) => `$oid${idx}: GitObjectID!`).join(', ');
+      const fields = batch
+        .map((_, idx) => `f${idx}: object(oid: $oid${idx}) { ... on Blob { byteSize } }`)
+        .join('\n      ');
+      const query = `query($owner: String!, $repo: String!, ${varDecls}) {
+  repository(owner: $owner, name: $repo) {
+      ${fields}
+  }
+}`;
+      const variables: Record<string, string> = { owner, repo };
+      batch.forEach((sha, idx) => {
+        variables[`oid${idx}`] = sha;
+      });
+
+      try {
+        const res = (await octokit.graphql(query, variables)) as {
+          repository?: Record<string, { byteSize?: number } | null>;
+        };
+        const repoData = res?.repository ?? {};
+        batch.forEach((sha, idx) => {
+          const byteSize = repoData[`f${idx}`]?.byteSize;
+          if (typeof byteSize === 'number' && byteSize >= 0) {
+            sizes.set(sha, byteSize);
+          }
+        });
+      } catch (err) {
+        core.debug(`GraphQL byteSize batch query failed, falling back to REST getBlob: ${String(err)}`);
+        graphqlSucceeded = false;
+        break;
+      }
+    }
+
+    if (graphqlSucceeded) {
+      return sizes;
+    }
+  }
+
+  // Fallback: bounded-concurrency REST git.getBlob for any SHAs not resolved via GraphQL
+  const missing = uniqueShas.filter((sha) => !sizes.has(sha));
+  const concurrency = 5;
+  for (let i = 0; i < missing.length; i += concurrency) {
+    const chunk = missing.slice(i, i + concurrency);
+    await Promise.all(
+      chunk.map(async (sha) => {
+        try {
+          const blob = await octokit.rest.git.getBlob({ owner, repo, file_sha: sha });
+          if (typeof blob.data.size === 'number' && blob.data.size >= 0) {
+            sizes.set(sha, blob.data.size);
+          }
+        } catch (err) {
+          core.debug(`REST getBlob failed for sha ${sha}: ${String(err)}`);
+        }
+      })
+    );
+  }
+
+  return sizes;
+}
+
 export async function fetchPrDiffFiles(
   octokit: ReturnType<typeof github.getOctokit>,
   owner: string,
@@ -155,35 +234,23 @@ export async function fetchPrDiffFiles(
     per_page: 100,
   });
 
-  const files: PullRequestDiffFile[] = [];
-  for (const f of rawFiles) {
-    let sizeBytes: number | undefined;
-    if (f.status !== 'removed' && isFixtureOrSnapshotFile(f.filename) && f.sha) {
-      try {
-        const blob = await octokit.rest.git.getBlob({
-          owner,
-          repo,
-          file_sha: f.sha,
-        });
-        if (typeof blob.data.size === 'number' && blob.data.size >= 0) {
-          sizeBytes = blob.data.size;
-        }
-      } catch (err) {
-        core.debug(`Could not fetch blob size for fixture "${f.filename}": ${String(err)}`);
-      }
-    }
+  const fixtureShas = rawFiles
+    .filter((f) => f.status !== 'removed' && isFixtureOrSnapshotFile(f.filename) && f.sha)
+    .map((f) => f.sha);
 
-    files.push({
-      filename: f.filename,
-      status: f.status,
-      additions: f.additions,
-      deletions: f.deletions,
-      patch: f.patch,
-      sizeBytes,
-    });
-  }
+  const blobSizes = await fetchBlobSizesBatch(octokit, owner, repo, fixtureShas);
 
-  return files;
+  return rawFiles.map((f) => ({
+    filename: f.filename,
+    status: f.status,
+    additions: f.additions,
+    deletions: f.deletions,
+    patch: f.patch,
+    sizeBytes:
+      f.status !== 'removed' && isFixtureOrSnapshotFile(f.filename) && f.sha
+        ? blobSizes.get(f.sha)
+        : undefined,
+  }));
 }
 
 export async function upsertPrComment(
@@ -263,6 +330,12 @@ export async function run(): Promise<void> {
             topSlowTests: config.topSlowTests,
           })
         : null;
+
+    if (config.testReportPaths.length > 0 && !testSummary) {
+      const zeroMatchMsg = `Configured \`test-report-paths\` (${config.testReportPaths.join(', ')}) matched 0 readable test report files.`;
+      core.warning(zeroMatchMsg);
+      ciResult.notes.push(zeroMatchMsg);
+    }
 
     let bloatResult = null;
     if (config.enableBloatScan && octokit && prNumber) {

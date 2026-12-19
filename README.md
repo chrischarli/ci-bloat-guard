@@ -199,11 +199,13 @@ node dist/cli.js --base origin/main
 
 | Rule ID | Severity | What It Catches |
 | :--- | :--- | :--- |
-| `hardcoded-sleep` | High | `time.sleep()`, `asyncio.sleep()`, `Thread.sleep()`, `time.Sleep()`, `page.waitForTimeout()`, `cy.wait(<ms>)`, and `setTimeout(..., >=500ms)` added in test files. |
-| `unmocked-network` | High | Direct external HTTP calls (`fetch`, `axios`, `requests`, `httpx`, `http.Get`) in tests (excludes `localhost`, `127.0.0.1`, `example.com`, and mock stubs). |
-| `oversized-fixture` | Medium / High | Added or updated test fixtures/snapshots (`.snap`, `.json`, `.csv`, `.har`, `.sql`, etc.) exceeding `max-fixture-kb` (checked via GitHub Blob API in `workflow_run` mode and disk size locally). |
+| `hardcoded-sleep` | High | `time.sleep()`, `asyncio.sleep()`, `Thread.sleep()`, `time.Sleep()`, `page.waitForTimeout()`, `cy.wait(<ms>)`, and `setTimeout(..., >=500ms)` added in test code (ignores string literals, comments, and `// ci-bloat-guard-ignore` lines). |
+| `unmocked-network` | High | Direct external HTTP calls (`fetch`, `axios`, `requests`, `httpx`, `http.Get`) in test code (excludes `localhost`, `127.0.0.1`, `example.com`, string literals, mock stubs, and `// ci-bloat-guard-ignore` lines). |
+| `oversized-fixture` | Medium / High | Added or updated test fixtures/snapshots (`.snap`, `.json`, `.csv`, `.har`, `.sql`, etc.) exceeding `max-fixture-kb` (checked via batched GitHub GraphQL `byteSize` in `workflow_run` mode and disk size locally). |
 | `duplicate-test-block` | Medium / High | Copy-pasted / near-identical test blocks added in the same PR (after normalizing literals), suggesting table-driven / parameterized tests. |
 | `test-to-source-ratio` | Low | PRs adding large amounts of test code relative to source code above `max-test-to-src-ratio` (excludes fixture/snapshot files). |
+
+> **Suppressing intentional cases:** Add `// ci-bloat-guard-ignore` (or `# ci-bloat-guard-ignore` in Python) on the same line, or `// ci-bloat-guard-ignore-next-line` on the line above, to silence an intentional delay or HTTP call in a test.
 
 ---
 

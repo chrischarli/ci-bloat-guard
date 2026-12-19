@@ -170,10 +170,17 @@ export function runCli(
         })
       : null;
 
+  const notes = [diffNote];
+  if (reportPatterns.length > 0 && !tests) {
+    notes.push(
+      `Configured \`--reports\` (${reportPatterns.join(', ')}) matched 0 readable test report files.`
+    );
+  }
+
   const ci = {
     currentRun: null,
     baseline: null,
-    notes: [diffNote],
+    notes,
   };
 
   const budget = evaluateBudgetGates(ci, bloat, {

@@ -7,13 +7,17 @@ import {
 } from './types';
 import { calculateBillableMinutes, resolveRunnerRate, roundUsd } from './pricing';
 
+const JOBS_PER_PAGE = 100;
+const MAX_JOB_PAGES = 10;
+
 export interface ActionsApiClient {
   listJobsForWorkflowRun(params: {
     owner: string;
     repo: string;
     run_id: number;
     per_page?: number;
-  }): Promise<{ data: { jobs: RawWorkflowJob[] } }>;
+    page?: number;
+  }): Promise<{ data: { total_count?: number; jobs: RawWorkflowJob[] } }>;
   listWorkflowRunsForRepo(params: {
     owner: string;
     repo: string;
@@ -37,6 +41,7 @@ export interface ActionsApiClient {
     repo: string;
     workflow_id: number | string;
     branch?: string;
+    event?: string;
     status?: string;
     per_page?: number;
   }): Promise<{
@@ -67,6 +72,37 @@ export interface ActionsApiClient {
 export interface ComputeRunOptions {
   excludeIncompleteJobs?: boolean;
   excludeJobName?: string;
+}
+
+export async function listAllJobsForWorkflowRun(
+  actionsApi: ActionsApiClient,
+  owner: string,
+  repo: string,
+  runId: number
+): Promise<RawWorkflowJob[]> {
+  const allJobs: RawWorkflowJob[] = [];
+
+  for (let page = 1; page <= MAX_JOB_PAGES; page += 1) {
+    const res = await actionsApi.listJobsForWorkflowRun({
+      owner,
+      repo,
+      run_id: runId,
+      per_page: JOBS_PER_PAGE,
+      page,
+    });
+    const batch = res.data.jobs ?? [];
+    allJobs.push(...batch);
+
+    const totalCount = res.data.total_count;
+    if (
+      batch.length < JOBS_PER_PAGE ||
+      (typeof totalCount === 'number' && allJobs.length >= totalCount)
+    ) {
+      break;
+    }
+  }
+
+  return allJobs;
 }
 
 export function computeRunCostSummary(
@@ -171,7 +207,8 @@ export function computeJobDurationSeconds(job: RawWorkflowJob): number {
 export function computeBaselineComparison(
   current: RunCostSummary,
   baselineRuns: RunCostSummary[],
-  baseBranch: string
+  baseBranch: string,
+  source: 'base-branch' | 'recent-prs' = 'base-branch'
 ): BaselineComparison | null {
   if (baselineRuns.length === 0) {
     return null;
@@ -203,6 +240,7 @@ export function computeBaselineComparison(
 
   return {
     baseBranch,
+    source,
     sampleCount: count,
     avgDurationSec,
     avgWallClockSec,
@@ -240,17 +278,17 @@ export async function analyzeCiRunAndBaseline(options: {
     const workflowName =
       options.workflowNameHint || runInfo.data.name || `Workflow #${workflowId}`;
 
-    const jobsRes = await options.actionsApi.listJobsForWorkflowRun({
-      owner: options.owner,
-      repo: options.repo,
-      run_id: options.targetRunId,
-      per_page: 100,
-    });
+    const rawJobs = await listAllJobsForWorkflowRun(
+      options.actionsApi,
+      options.owner,
+      options.repo,
+      options.targetRunId
+    );
 
     const currentRun = computeRunCostSummary(
       options.targetRunId,
       workflowName,
-      jobsRes.data.jobs,
+      rawJobs,
       options.customRates,
       {
         excludeIncompleteJobs: Boolean(options.isPullRequestMode),
@@ -277,47 +315,72 @@ export async function analyzeCiRunAndBaseline(options: {
       return { currentRun, baseline: null, notes };
     }
 
+    const fetchLimit = Math.min(30, Math.max(options.baselineRunsCount * 3, 10));
     const baselineRunList = await options.actionsApi.listWorkflowRuns({
       owner: options.owner,
       repo: options.repo,
       workflow_id: workflowId,
       branch: baseBranch,
       status: 'completed',
-      per_page: Math.min(30, Math.max(options.baselineRunsCount * 3, 10)),
+      per_page: fetchLimit,
     });
 
-    const successfulBaselineRuns = baselineRunList.data.workflow_runs
+    let baselineSource: 'base-branch' | 'recent-prs' = 'base-branch';
+    let successfulBaselineRuns = baselineRunList.data.workflow_runs
       .filter((r) => r.id !== options.targetRunId && r.conclusion === 'success')
       .slice(0, options.baselineRunsCount);
 
+    // Fallback for PR-only workflows that never run on base-branch pushes
+    if (successfulBaselineRuns.length === 0) {
+      const prRunList = await options.actionsApi.listWorkflowRuns({
+        owner: options.owner,
+        repo: options.repo,
+        workflow_id: workflowId,
+        event: 'pull_request',
+        status: 'completed',
+        per_page: fetchLimit,
+      });
+      const recentPrRuns = prRunList.data.workflow_runs
+        .filter((r) => r.id !== options.targetRunId && r.conclusion === 'success')
+        .slice(0, options.baselineRunsCount);
+      if (recentPrRuns.length > 0) {
+        baselineSource = 'recent-prs';
+        successfulBaselineRuns = recentPrRuns;
+        notes.push(
+          `No successful runs found on base branch \`${baseBranch}\`; using ${recentPrRuns.length} recent successful PR run(s) as fallback baseline.`
+        );
+      }
+    }
+
     if (successfulBaselineRuns.length === 0) {
       notes.push(
-        `No recent successful runs found on base branch \`${baseBranch}\` for workflow "${workflowName}" to establish a baseline.`
+        `No recent successful runs found on base branch \`${baseBranch}\` or recent PRs for workflow "${workflowName}" to establish a baseline.`
       );
       return { currentRun, baseline: null, notes };
     }
 
     const baselineSummaries: RunCostSummary[] = [];
     for (const run of successfulBaselineRuns) {
-      const bJobsRes = await options.actionsApi.listJobsForWorkflowRun({
-        owner: options.owner,
-        repo: options.repo,
-        run_id: run.id,
-        per_page: 100,
-      });
-      const summary = computeRunCostSummary(
-        run.id,
-        workflowName,
-        bJobsRes.data.jobs,
-        options.customRates,
-        { excludeIncompleteJobs: true }
+      const bJobs = await listAllJobsForWorkflowRun(
+        options.actionsApi,
+        options.owner,
+        options.repo,
+        run.id
       );
+      const summary = computeRunCostSummary(run.id, workflowName, bJobs, options.customRates, {
+        excludeIncompleteJobs: true,
+      });
       if (summary.jobs.length > 0) {
         baselineSummaries.push(summary);
       }
     }
 
-    const baseline = computeBaselineComparison(currentRun, baselineSummaries, baseBranch);
+    const baseline = computeBaselineComparison(
+      currentRun,
+      baselineSummaries,
+      baseBranch,
+      baselineSource
+    );
     return { currentRun, baseline, notes };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);

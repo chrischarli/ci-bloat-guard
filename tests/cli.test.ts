@@ -64,6 +64,20 @@ describe('local CLI', () => {
     }
   });
 
+  it('warns when --reports pattern matches zero readable files', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ci-bloat-guard-cli-zero-'));
+    try {
+      const res = runCli(['--reports', 'nonexistent/*.xml', '--json'], dir);
+      expect(res.exitCode).toBe(0);
+      expect(res.report?.tests).toBeNull();
+      expect(res.report?.ci.notes.some((n) => n.includes('matched 0 readable test report'))).toBe(
+        true
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('prints help text with exit code 0', () => {
     const res = runCli(['--help']);
     expect(res.exitCode).toBe(0);

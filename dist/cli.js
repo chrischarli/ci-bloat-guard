@@ -2172,6 +2172,9 @@ var NON_SOURCE_EXTENSIONS = /* @__PURE__ */ new Set([
   ".snap",
   ".csv"
 ]);
+var HASH_COMMENT_EXTENSIONS = /* @__PURE__ */ new Set([".py", ".rb", ".sh", ".bash", ".zsh", ".pl", ".r"]);
+var INLINE_IGNORE_REGEX = /ci-bloat-guard-ignore(?!-next-line)\b/i;
+var NEXT_LINE_IGNORE_REGEX = /ci-bloat-guard-ignore-next-line\b/i;
 var SLEEP_PATTERNS = [
   { regex: /\btime\.sleep\s*\(/, label: "time.sleep()" },
   { regex: /\basyncio\.sleep\s*\(/, label: "asyncio.sleep()" },
@@ -2184,7 +2187,7 @@ var SLEEP_PATTERNS = [
     label: "setTimeout(..., >=500ms)"
   }
 ];
-var NETWORK_CALL_REGEX = /\b(?:fetch|axios\.(?:get|post|put|patch|delete|request)|requests\.(?:get|post|put|patch|delete|request)|httpx\.(?:get|post|put|patch|delete|request)|http\.(?:Get|Post|Head)|urllib\.request\.urlopen)\s*\(\s*[`'"]https?:\/\/([^`'"\s/]+)/;
+var NETWORK_CALL_REGEX = /\b(?:fetch|axios\.(?:get|post|put|patch|delete|request)|requests\.(?:get|post|put|patch|delete|request)|httpx\.(?:get|post|put|patch|delete|request)|http\.(?:Get|Post|Head)|urllib\.request\.urlopen)\s*\(\s*[`'"]https?:\/\/([^`'"\s/]+)/g;
 var LOCAL_OR_MOCK_HOSTS = /* @__PURE__ */ new Set([
   "localhost",
   "127.0.0.1",
@@ -2243,6 +2246,121 @@ function extractAddedLinesFromPatch(patch) {
     }
   }
   return added;
+}
+function maskStringsAndComments(addedLines, filename) {
+  const ext = (0, import_node_path.extname)(filename).toLowerCase();
+  const usesHashComment = HASH_COMMENT_EXTENSIONS.has(ext);
+  let inBlockComment = false;
+  let inBacktick = false;
+  let tripleQuote = null;
+  let prevLineNumber = -1;
+  const maskedLines = [];
+  for (const entry of addedLines) {
+    if (prevLineNumber !== -1 && entry.lineNumber !== prevLineNumber + 1) {
+      inBlockComment = false;
+      inBacktick = false;
+      tripleQuote = null;
+    }
+    prevLineNumber = entry.lineNumber;
+    const line = entry.content;
+    const out = new Array(line.length).fill(" ");
+    let inSingleQuote = false;
+    let inDoubleQuote = false;
+    let i = 0;
+    while (i < line.length) {
+      const ch = line[i];
+      const next = line[i + 1] ?? "";
+      const next3 = line.slice(i, i + 3);
+      if (inBlockComment) {
+        if (ch === "*" && next === "/") {
+          inBlockComment = false;
+          i += 2;
+        } else {
+          i += 1;
+        }
+        continue;
+      }
+      if (tripleQuote) {
+        if (ch === "\\") {
+          i += 2;
+        } else if (next3 === tripleQuote) {
+          tripleQuote = null;
+          i += 3;
+        } else {
+          i += 1;
+        }
+        continue;
+      }
+      if (inBacktick) {
+        if (ch === "\\") {
+          i += 2;
+        } else if (ch === "`") {
+          inBacktick = false;
+          i += 1;
+        } else {
+          i += 1;
+        }
+        continue;
+      }
+      if (inSingleQuote) {
+        if (ch === "\\") {
+          i += 2;
+        } else if (ch === "'") {
+          inSingleQuote = false;
+          i += 1;
+        } else {
+          i += 1;
+        }
+        continue;
+      }
+      if (inDoubleQuote) {
+        if (ch === "\\") {
+          i += 2;
+        } else if (ch === '"') {
+          inDoubleQuote = false;
+          i += 1;
+        } else {
+          i += 1;
+        }
+        continue;
+      }
+      if (usesHashComment && ch === "#") {
+        break;
+      }
+      if (!usesHashComment && ch === "/" && next === "/") {
+        break;
+      }
+      if (!usesHashComment && ch === "/" && next === "*") {
+        inBlockComment = true;
+        i += 2;
+        continue;
+      }
+      if (usesHashComment && (next3 === '"""' || next3 === "'''")) {
+        tripleQuote = next3;
+        i += 3;
+        continue;
+      }
+      if (!usesHashComment && ch === "`") {
+        inBacktick = true;
+        i += 1;
+        continue;
+      }
+      if (ch === "'") {
+        inSingleQuote = true;
+        i += 1;
+        continue;
+      }
+      if (ch === '"') {
+        inDoubleQuote = true;
+        i += 1;
+        continue;
+      }
+      out[i] = ch;
+      i += 1;
+    }
+    maskedLines.push(out.join(""));
+  }
+  return maskedLines;
 }
 function isCommentLine(content) {
   const trimmed = content.trim();
@@ -2330,12 +2448,22 @@ function scanPullRequestDiff(files, options) {
       continue;
     }
     const addedLines = extractAddedLinesFromPatch(file.patch);
-    for (const entry of addedLines) {
-      if (isCommentLine(entry.content)) {
+    const codeOnlyLines = maskStringsAndComments(addedLines, file.filename);
+    for (let idx = 0; idx < addedLines.length; idx += 1) {
+      const entry = addedLines[idx];
+      const codeOnly = codeOnlyLines[idx] ?? "";
+      const prevEntry = idx > 0 ? addedLines[idx - 1] : null;
+      if (INLINE_IGNORE_REGEX.test(entry.content)) {
+        continue;
+      }
+      if (prevEntry && prevEntry.lineNumber === entry.lineNumber - 1 && NEXT_LINE_IGNORE_REGEX.test(prevEntry.content)) {
+        continue;
+      }
+      if (codeOnly.trim().length === 0) {
         continue;
       }
       for (const pattern of SLEEP_PATTERNS) {
-        const match = entry.content.match(pattern.regex);
+        const match = codeOnly.match(pattern.regex);
         if (!match) {
           continue;
         }
@@ -2356,9 +2484,12 @@ function scanPullRequestDiff(files, options) {
         });
         break;
       }
-      if (!MOCK_CONTEXT_HINT.test(entry.content)) {
-        const netMatch = entry.content.match(NETWORK_CALL_REGEX);
-        if (netMatch) {
+      if (!MOCK_CONTEXT_HINT.test(codeOnly)) {
+        for (const netMatch of entry.content.matchAll(NETWORK_CALL_REGEX)) {
+          const matchIndex = netMatch.index ?? -1;
+          if (matchIndex < 0 || codeOnly[matchIndex] === " ") {
+            continue;
+          }
           const host = (netMatch[1] ?? "").split(":")[0].toLowerCase();
           if (host && !LOCAL_OR_MOCK_HOSTS.has(host) && !host.endsWith(".local")) {
             findings.push({
@@ -2370,6 +2501,7 @@ function scanPullRequestDiff(files, options) {
               suggestion: "Mock external HTTP dependencies (e.g., MSW, nock, responses, httptest) so CI runs stay fast and deterministic.",
               snippet: entry.content.trim().slice(0, 120)
             });
+            break;
           }
         }
       }
@@ -2857,8 +2989,9 @@ function renderMarkdownReport(report) {
   if (report.ci.currentRun && report.ci.currentRun.jobs.length > 0) {
     const run = report.ci.currentRun;
     const base = report.ci.baseline;
-    const computeDeltaText = base ? `${formatSignedDelta(base.durationDeltaSec, "s")} (${formatSignedDelta(base.durationDeltaPct, "%")}) vs \`${base.baseBranch}\` avg (${formatDurationSec(base.avgDurationSec)}, n=${base.sampleCount})` : "Sum across completed jobs (no baseline yet)";
-    const wallClockDeltaText = base ? `${formatSignedDelta(base.wallClockDeltaSec, "s")} vs \`${base.baseBranch}\` avg (${formatDurationSec(base.avgWallClockSec)})` : "Earliest start to latest completion";
+    const baseLabel = base?.source === "recent-prs" ? "recent PRs avg" : base ? `\`${base.baseBranch}\` avg` : "";
+    const computeDeltaText = base ? `${formatSignedDelta(base.durationDeltaSec, "s")} (${formatSignedDelta(base.durationDeltaPct, "%")}) vs ${baseLabel} (${formatDurationSec(base.avgDurationSec)}, n=${base.sampleCount})` : "Sum across completed jobs (no baseline yet)";
+    const wallClockDeltaText = base ? `${formatSignedDelta(base.wallClockDeltaSec, "s")} vs ${baseLabel} (${formatDurationSec(base.avgWallClockSec)})` : "Earliest start to latest completion";
     const billedDeltaText = base ? `${formatSignedDelta(base.billedMinutesDelta, " min")} vs avg (${base.avgBilledMinutes} min)` : "Rounded up per job";
     const costDeltaText = base ? `${formatUsd(base.costDeltaUsd, true)} vs avg (${formatUsd(base.avgCostUsd)})` : "Standard runner estimate";
     kpiRows.push(
@@ -3083,10 +3216,16 @@ ${msg}` : msg;
     topSlowTests: 10,
     cwd
   }) : null;
+  const notes = [diffNote];
+  if (reportPatterns.length > 0 && !tests) {
+    notes.push(
+      `Configured \`--reports\` (${reportPatterns.join(", ")}) matched 0 readable test report files.`
+    );
+  }
   const ci = {
     currentRun: null,
     baseline: null,
-    notes: [diffNote]
+    notes
   };
   const budget = evaluateBudgetGates(ci, bloat, {
     maxDurationIncreasePct: 0,

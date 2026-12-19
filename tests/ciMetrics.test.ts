@@ -213,7 +213,89 @@ describe('ciMetrics', () => {
 
     expect(result.currentRun?.jobs).toHaveLength(1);
     expect(result.currentRun?.totalDurationSec).toBe(180);
+    expect(result.baseline?.source).toBe('base-branch');
     expect(result.baseline?.sampleCount).toBe(2);
     expect(result.baseline?.durationDeltaPct).toBe(100);
+  });
+
+  it('paginates workflow jobs beyond 100 and falls back to recent PR runs for PR-only workflows', async () => {
+    const page1Jobs = Array.from({ length: 100 }, (_, i) =>
+      makeJob({
+        id: i + 1,
+        name: `matrix-${i + 1}`,
+        started_at: '2026-01-02T00:00:00Z',
+        completed_at: '2026-01-02T00:00:10Z', // 10s each
+      })
+    );
+    const page2Jobs = [
+      makeJob({
+        id: 101,
+        name: 'matrix-101',
+        started_at: '2026-01-02T00:00:00Z',
+        completed_at: '2026-01-02T00:00:10Z',
+      }),
+    ];
+
+    const mockApi: ActionsApiClient = {
+      async getWorkflowRun() {
+        return { data: { id: 80, name: 'PR Check', workflow_id: 777, head_branch: 'feat/pr' } };
+      },
+      async listJobsForWorkflowRun({ run_id, page = 1 }) {
+        if (run_id === 80) {
+          return {
+            data: {
+              total_count: 101,
+              jobs: page === 1 ? page1Jobs : page2Jobs,
+            },
+          };
+        }
+        return {
+          data: {
+            total_count: 1,
+            jobs: [
+              makeJob({
+                id: 901,
+                started_at: '2026-01-01T00:00:00Z',
+                completed_at: '2026-01-01T00:08:20Z', // 500s
+              }),
+            ],
+          },
+        };
+      },
+      async listWorkflowRuns({ branch, event }) {
+        if (branch === 'main') {
+          return { data: { workflow_runs: [] } }; // PR-only workflow has no main runs
+        }
+        if (event === 'pull_request') {
+          return {
+            data: {
+              workflow_runs: [
+                { id: 79, name: 'PR Check', workflow_id: 777, conclusion: 'success', head_branch: 'old-pr' },
+              ],
+            },
+          };
+        }
+        return { data: { workflow_runs: [] } };
+      },
+      async listWorkflowRunsForRepo() {
+        return { data: { workflow_runs: [] } };
+      },
+    };
+
+    const result = await analyzeCiRunAndBaseline({
+      actionsApi: mockApi,
+      owner: 'acme',
+      repo: 'mono',
+      targetRunId: 80,
+      baseBranch: 'main',
+      baselineRunsCount: 5,
+      customRates: {},
+    });
+
+    expect(result.currentRun?.jobs).toHaveLength(101);
+    expect(result.currentRun?.totalDurationSec).toBe(1010);
+    expect(result.baseline?.source).toBe('recent-prs');
+    expect(result.baseline?.sampleCount).toBe(1);
+    expect(result.notes.some((n) => n.includes('fallback baseline'))).toBe(true);
   });
 });

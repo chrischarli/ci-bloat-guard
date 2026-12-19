@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   extractAddedLinesFromPatch,
+  maskStringsAndComments,
   parseRawUnifiedDiff,
   scanPullRequestDiff,
 } from '../src/bloatScanner';
@@ -23,6 +24,83 @@ describe('bloatScanner', () => {
       { lineNumber: 12, content: 'const b = 2;' },
       { lineNumber: 13, content: 'time.sleep(5)' },
     ]);
+  });
+
+  it('ignores sleep and HTTP calls inside string literals, template strings, triple quotes, and ignore comments', () => {
+    const files: PullRequestDiffFile[] = [
+      {
+        filename: 'tests/scanner_fixtures.test.ts',
+        status: 'modified',
+        additions: 14,
+        deletions: 0,
+        patch: `@@ -1,0 +1,14 @@
++expect(row.content).toBe('time.sleep(5)');
++const sample = 'it("sleeps", async () => {\\n  await page.waitForTimeout(2000);\\n});';
++const templateFixture = \`
++  await page.waitForTimeout(3000);
++  await fetch("https://api.stripe.com/v1/charges");
++\`;
++expect(msg).toContain("fetch('https://api.github.com/repos')");
++await page.waitForTimeout(3000); // ci-bloat-guard-ignore
++// ci-bloat-guard-ignore-next-line
++await fetch("https://api.stripe.com/v1/charges");
++/* block comment
++   time.sleep(99)
++*/
++const ok = 1;`,
+      },
+      {
+        filename: 'tests/test_py_strings.py',
+        status: 'added',
+        additions: 6,
+        deletions: 0,
+        patch: `@@ -0,0 +1,6 @@
++SAMPLE = """
++time.sleep(10)
++requests.get("https://api.stripe.com/v1/charges")
++"""
++x = "time.sleep(2)"
++time.sleep(1)  # ci-bloat-guard-ignore`,
+      },
+    ];
+
+    const result = scanPullRequestDiff(files, {
+      maxFixtureKb: 100,
+      maxTestToSrcRatio: 5,
+      minTestLinesForRatio: 150,
+    });
+
+    expect(result.findings).toHaveLength(0);
+  });
+
+  it('still detects real sleep and external HTTP calls placed after string literals on the same line', () => {
+    const masked = maskStringsAndComments(
+      [{ lineNumber: 1, content: `const s = 'time.sleep(1)'; await fetch("https://api.stripe.com/v1");` }],
+      'tests/mixed.test.ts'
+    );
+    expect(masked[0]).not.toContain('time.sleep');
+    expect(masked[0]).toContain('await fetch');
+
+    const result = scanPullRequestDiff(
+      [
+        {
+          filename: 'tests/mixed.test.ts',
+          status: 'modified',
+          additions: 1,
+          deletions: 0,
+          patch: `@@ -1,0 +1,1 @@
++const s = 'time.sleep(1)'; await fetch("https://api.stripe.com/v1");`,
+        },
+      ],
+      {
+        maxFixtureKb: 100,
+        maxTestToSrcRatio: 5,
+        minTestLinesForRatio: 150,
+      }
+    );
+
+    expect(result.findings).toHaveLength(1);
+    expect(result.findings[0].ruleId).toBe('unmocked-network');
   });
 
   it('flags hardcoded sleeps and unmocked external HTTP calls in test files while ignoring localhost', () => {

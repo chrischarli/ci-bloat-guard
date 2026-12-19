@@ -56,6 +56,11 @@ const NON_SOURCE_EXTENSIONS = new Set([
   '.csv',
 ]);
 
+const HASH_COMMENT_EXTENSIONS = new Set(['.py', '.rb', '.sh', '.bash', '.zsh', '.pl', '.r']);
+
+const INLINE_IGNORE_REGEX = /ci-bloat-guard-ignore(?!-next-line)\b/i;
+const NEXT_LINE_IGNORE_REGEX = /ci-bloat-guard-ignore-next-line\b/i;
+
 const SLEEP_PATTERNS: Array<{ regex: RegExp; label: string }> = [
   { regex: /\btime\.sleep\s*\(/, label: 'time.sleep()' },
   { regex: /\basyncio\.sleep\s*\(/, label: 'asyncio.sleep()' },
@@ -70,7 +75,7 @@ const SLEEP_PATTERNS: Array<{ regex: RegExp; label: string }> = [
 ];
 
 const NETWORK_CALL_REGEX =
-  /\b(?:fetch|axios\.(?:get|post|put|patch|delete|request)|requests\.(?:get|post|put|patch|delete|request)|httpx\.(?:get|post|put|patch|delete|request)|http\.(?:Get|Post|Head)|urllib\.request\.urlopen)\s*\(\s*[`'"]https?:\/\/([^`'"\s/]+)/;
+  /\b(?:fetch|axios\.(?:get|post|put|patch|delete|request)|requests\.(?:get|post|put|patch|delete|request)|httpx\.(?:get|post|put|patch|delete|request)|http\.(?:Get|Post|Head)|urllib\.request\.urlopen)\s*\(\s*[`'"]https?:\/\/([^`'"\s/]+)/g;
 
 const LOCAL_OR_MOCK_HOSTS = new Set([
   'localhost',
@@ -141,6 +146,147 @@ export function extractAddedLinesFromPatch(patch: string): AddedDiffLine[] {
   }
 
   return added;
+}
+
+/**
+ * Produces a same-length "code-only" string for each added line where all characters
+ * inside string literals ('...', "...", `...`, """...""", '''...''') and comments
+ * (//, /* ... * /, or # in hash-comment languages) are replaced with spaces.
+ * Tracks multiline string/comment state across contiguous added lines.
+ */
+export function maskStringsAndComments(
+  addedLines: AddedDiffLine[],
+  filename: string
+): string[] {
+  const ext = extname(filename).toLowerCase();
+  const usesHashComment = HASH_COMMENT_EXTENSIONS.has(ext);
+
+  let inBlockComment = false;
+  let inBacktick = false;
+  let tripleQuote: '"""' | "'''" | null = null;
+  let prevLineNumber = -1;
+
+  const maskedLines: string[] = [];
+
+  for (const entry of addedLines) {
+    // Reset multiline state across non-contiguous diff hunks
+    if (prevLineNumber !== -1 && entry.lineNumber !== prevLineNumber + 1) {
+      inBlockComment = false;
+      inBacktick = false;
+      tripleQuote = null;
+    }
+    prevLineNumber = entry.lineNumber;
+
+    const line = entry.content;
+    const out: string[] = new Array<string>(line.length).fill(' ');
+    let inSingleQuote = false;
+    let inDoubleQuote = false;
+
+    let i = 0;
+    while (i < line.length) {
+      const ch = line[i];
+      const next = line[i + 1] ?? '';
+      const next3 = line.slice(i, i + 3);
+
+      if (inBlockComment) {
+        if (ch === '*' && next === '/') {
+          inBlockComment = false;
+          i += 2;
+        } else {
+          i += 1;
+        }
+        continue;
+      }
+
+      if (tripleQuote) {
+        if (ch === '\\') {
+          i += 2;
+        } else if (next3 === tripleQuote) {
+          tripleQuote = null;
+          i += 3;
+        } else {
+          i += 1;
+        }
+        continue;
+      }
+
+      if (inBacktick) {
+        if (ch === '\\') {
+          i += 2;
+        } else if (ch === '`') {
+          inBacktick = false;
+          i += 1;
+        } else {
+          i += 1;
+        }
+        continue;
+      }
+
+      if (inSingleQuote) {
+        if (ch === '\\') {
+          i += 2;
+        } else if (ch === "'") {
+          inSingleQuote = false;
+          i += 1;
+        } else {
+          i += 1;
+        }
+        continue;
+      }
+
+      if (inDoubleQuote) {
+        if (ch === '\\') {
+          i += 2;
+        } else if (ch === '"') {
+          inDoubleQuote = false;
+          i += 1;
+        } else {
+          i += 1;
+        }
+        continue;
+      }
+
+      // Not currently inside a string or comment
+      if (usesHashComment && ch === '#') {
+        break; // Rest of line is comment
+      }
+      if (!usesHashComment && ch === '/' && next === '/') {
+        break; // Rest of line is comment
+      }
+      if (!usesHashComment && ch === '/' && next === '*') {
+        inBlockComment = true;
+        i += 2;
+        continue;
+      }
+      if (usesHashComment && (next3 === '"""' || next3 === "'''")) {
+        tripleQuote = next3;
+        i += 3;
+        continue;
+      }
+      if (!usesHashComment && ch === '`') {
+        inBacktick = true;
+        i += 1;
+        continue;
+      }
+      if (ch === "'") {
+        inSingleQuote = true;
+        i += 1;
+        continue;
+      }
+      if (ch === '"') {
+        inDoubleQuote = true;
+        i += 1;
+        continue;
+      }
+
+      out[i] = ch;
+      i += 1;
+    }
+
+    maskedLines.push(out.join(''));
+  }
+
+  return maskedLines;
 }
 
 function isCommentLine(content: string): boolean {
@@ -274,15 +420,33 @@ export function scanPullRequestDiff(
     }
 
     const addedLines = extractAddedLinesFromPatch(file.patch);
+    const codeOnlyLines = maskStringsAndComments(addedLines, file.filename);
 
-    // Rule 2 & 3: Hardcoded sleeps and unmocked external network calls in added test lines
-    for (const entry of addedLines) {
-      if (isCommentLine(entry.content)) {
+    // Rule 2 & 3: Hardcoded sleeps and unmocked external network calls in added test code
+    for (let idx = 0; idx < addedLines.length; idx += 1) {
+      const entry = addedLines[idx];
+      const codeOnly = codeOnlyLines[idx] ?? '';
+      const prevEntry = idx > 0 ? addedLines[idx - 1] : null;
+
+      // Inline or next-line suppression
+      if (INLINE_IGNORE_REGEX.test(entry.content)) {
+        continue;
+      }
+      if (
+        prevEntry &&
+        prevEntry.lineNumber === entry.lineNumber - 1 &&
+        NEXT_LINE_IGNORE_REGEX.test(prevEntry.content)
+      ) {
         continue;
       }
 
+      if (codeOnly.trim().length === 0) {
+        continue;
+      }
+
+      // Check hardcoded sleeps strictly against code outside string literals and comments
       for (const pattern of SLEEP_PATTERNS) {
-        const match = entry.content.match(pattern.regex);
+        const match = codeOnly.match(pattern.regex);
         if (!match) {
           continue;
         }
@@ -305,9 +469,13 @@ export function scanPullRequestDiff(
         break;
       }
 
-      if (!MOCK_CONTEXT_HINT.test(entry.content)) {
-        const netMatch = entry.content.match(NETWORK_CALL_REGEX);
-        if (netMatch) {
+      // Check unmocked external HTTP calls only when the call identifier itself is real code (outside strings/comments)
+      if (!MOCK_CONTEXT_HINT.test(codeOnly)) {
+        for (const netMatch of entry.content.matchAll(NETWORK_CALL_REGEX)) {
+          const matchIndex = netMatch.index ?? -1;
+          if (matchIndex < 0 || codeOnly[matchIndex] === ' ') {
+            continue; // Inside a string literal or comment
+          }
           const host = (netMatch[1] ?? '').split(':')[0].toLowerCase();
           if (host && !LOCAL_OR_MOCK_HOSTS.has(host) && !host.endsWith('.local')) {
             findings.push({
@@ -320,6 +488,7 @@ export function scanPullRequestDiff(
                 'Mock external HTTP dependencies (e.g., MSW, nock, responses, httptest) so CI runs stay fast and deterministic.',
               snippet: entry.content.trim().slice(0, 120),
             });
+            break;
           }
         }
       }

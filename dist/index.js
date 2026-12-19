@@ -25974,6 +25974,7 @@ var require_fxp = __commonJS({
 // src/index.ts
 var index_exports = {};
 __export(index_exports, {
+  fetchBlobSizesBatch: () => fetchBlobSizesBatch,
   fetchPrDiffFiles: () => fetchPrDiffFiles,
   readConfigFromInputs: () => readConfigFromInputs,
   resolveEventTarget: () => resolveEventTarget,
@@ -26096,6 +26097,27 @@ function roundUsd(value) {
 }
 
 // src/ciMetrics.ts
+var JOBS_PER_PAGE = 100;
+var MAX_JOB_PAGES = 10;
+async function listAllJobsForWorkflowRun(actionsApi, owner, repo, runId) {
+  const allJobs = [];
+  for (let page = 1; page <= MAX_JOB_PAGES; page += 1) {
+    const res = await actionsApi.listJobsForWorkflowRun({
+      owner,
+      repo,
+      run_id: runId,
+      per_page: JOBS_PER_PAGE,
+      page
+    });
+    const batch = res.data.jobs ?? [];
+    allJobs.push(...batch);
+    const totalCount = res.data.total_count;
+    if (batch.length < JOBS_PER_PAGE || typeof totalCount === "number" && allJobs.length >= totalCount) {
+      break;
+    }
+  }
+  return allJobs;
+}
 function computeRunCostSummary(runId, workflowName, rawJobs, customRates = {}, options = {}) {
   const jobs = [];
   let totalDurationSec = 0;
@@ -26172,7 +26194,7 @@ function computeJobDurationSeconds(job) {
   }
   return Math.max(0, Math.round((endMs - startMs) / 1e3));
 }
-function computeBaselineComparison(current, baselineRuns, baseBranch) {
+function computeBaselineComparison(current, baselineRuns, baseBranch, source = "base-branch") {
   if (baselineRuns.length === 0) {
     return null;
   }
@@ -26194,6 +26216,7 @@ function computeBaselineComparison(current, baselineRuns, baseBranch) {
   const costDeltaUsd = roundUsd(current.totalEstimatedCostUsd - avgCostUsd);
   return {
     baseBranch,
+    source,
     sampleCount: count,
     avgDurationSec,
     avgWallClockSec,
@@ -26216,16 +26239,16 @@ async function analyzeCiRunAndBaseline(options) {
     });
     const workflowId = runInfo.data.workflow_id;
     const workflowName = options.workflowNameHint || runInfo.data.name || `Workflow #${workflowId}`;
-    const jobsRes = await options.actionsApi.listJobsForWorkflowRun({
-      owner: options.owner,
-      repo: options.repo,
-      run_id: options.targetRunId,
-      per_page: 100
-    });
+    const rawJobs = await listAllJobsForWorkflowRun(
+      options.actionsApi,
+      options.owner,
+      options.repo,
+      options.targetRunId
+    );
     const currentRun = computeRunCostSummary(
       options.targetRunId,
       workflowName,
-      jobsRes.data.jobs,
+      rawJobs,
       options.customRates,
       {
         excludeIncompleteJobs: Boolean(options.isPullRequestMode),
@@ -26248,41 +26271,62 @@ async function analyzeCiRunAndBaseline(options) {
     if (!baseBranch || options.baselineRunsCount <= 0) {
       return { currentRun, baseline: null, notes };
     }
+    const fetchLimit = Math.min(30, Math.max(options.baselineRunsCount * 3, 10));
     const baselineRunList = await options.actionsApi.listWorkflowRuns({
       owner: options.owner,
       repo: options.repo,
       workflow_id: workflowId,
       branch: baseBranch,
       status: "completed",
-      per_page: Math.min(30, Math.max(options.baselineRunsCount * 3, 10))
+      per_page: fetchLimit
     });
-    const successfulBaselineRuns = baselineRunList.data.workflow_runs.filter((r) => r.id !== options.targetRunId && r.conclusion === "success").slice(0, options.baselineRunsCount);
+    let baselineSource = "base-branch";
+    let successfulBaselineRuns = baselineRunList.data.workflow_runs.filter((r) => r.id !== options.targetRunId && r.conclusion === "success").slice(0, options.baselineRunsCount);
+    if (successfulBaselineRuns.length === 0) {
+      const prRunList = await options.actionsApi.listWorkflowRuns({
+        owner: options.owner,
+        repo: options.repo,
+        workflow_id: workflowId,
+        event: "pull_request",
+        status: "completed",
+        per_page: fetchLimit
+      });
+      const recentPrRuns = prRunList.data.workflow_runs.filter((r) => r.id !== options.targetRunId && r.conclusion === "success").slice(0, options.baselineRunsCount);
+      if (recentPrRuns.length > 0) {
+        baselineSource = "recent-prs";
+        successfulBaselineRuns = recentPrRuns;
+        notes.push(
+          `No successful runs found on base branch \`${baseBranch}\`; using ${recentPrRuns.length} recent successful PR run(s) as fallback baseline.`
+        );
+      }
+    }
     if (successfulBaselineRuns.length === 0) {
       notes.push(
-        `No recent successful runs found on base branch \`${baseBranch}\` for workflow "${workflowName}" to establish a baseline.`
+        `No recent successful runs found on base branch \`${baseBranch}\` or recent PRs for workflow "${workflowName}" to establish a baseline.`
       );
       return { currentRun, baseline: null, notes };
     }
     const baselineSummaries = [];
     for (const run2 of successfulBaselineRuns) {
-      const bJobsRes = await options.actionsApi.listJobsForWorkflowRun({
-        owner: options.owner,
-        repo: options.repo,
-        run_id: run2.id,
-        per_page: 100
-      });
-      const summary2 = computeRunCostSummary(
-        run2.id,
-        workflowName,
-        bJobsRes.data.jobs,
-        options.customRates,
-        { excludeIncompleteJobs: true }
+      const bJobs = await listAllJobsForWorkflowRun(
+        options.actionsApi,
+        options.owner,
+        options.repo,
+        run2.id
       );
+      const summary2 = computeRunCostSummary(run2.id, workflowName, bJobs, options.customRates, {
+        excludeIncompleteJobs: true
+      });
       if (summary2.jobs.length > 0) {
         baselineSummaries.push(summary2);
       }
     }
-    const baseline = computeBaselineComparison(currentRun, baselineSummaries, baseBranch);
+    const baseline = computeBaselineComparison(
+      currentRun,
+      baselineSummaries,
+      baseBranch,
+      baselineSource
+    );
     return { currentRun, baseline, notes };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
@@ -26623,6 +26667,9 @@ var NON_SOURCE_EXTENSIONS = /* @__PURE__ */ new Set([
   ".snap",
   ".csv"
 ]);
+var HASH_COMMENT_EXTENSIONS = /* @__PURE__ */ new Set([".py", ".rb", ".sh", ".bash", ".zsh", ".pl", ".r"]);
+var INLINE_IGNORE_REGEX = /ci-bloat-guard-ignore(?!-next-line)\b/i;
+var NEXT_LINE_IGNORE_REGEX = /ci-bloat-guard-ignore-next-line\b/i;
 var SLEEP_PATTERNS = [
   { regex: /\btime\.sleep\s*\(/, label: "time.sleep()" },
   { regex: /\basyncio\.sleep\s*\(/, label: "asyncio.sleep()" },
@@ -26635,7 +26682,7 @@ var SLEEP_PATTERNS = [
     label: "setTimeout(..., >=500ms)"
   }
 ];
-var NETWORK_CALL_REGEX = /\b(?:fetch|axios\.(?:get|post|put|patch|delete|request)|requests\.(?:get|post|put|patch|delete|request)|httpx\.(?:get|post|put|patch|delete|request)|http\.(?:Get|Post|Head)|urllib\.request\.urlopen)\s*\(\s*[`'"]https?:\/\/([^`'"\s/]+)/;
+var NETWORK_CALL_REGEX = /\b(?:fetch|axios\.(?:get|post|put|patch|delete|request)|requests\.(?:get|post|put|patch|delete|request)|httpx\.(?:get|post|put|patch|delete|request)|http\.(?:Get|Post|Head)|urllib\.request\.urlopen)\s*\(\s*[`'"]https?:\/\/([^`'"\s/]+)/g;
 var LOCAL_OR_MOCK_HOSTS = /* @__PURE__ */ new Set([
   "localhost",
   "127.0.0.1",
@@ -26694,6 +26741,121 @@ function extractAddedLinesFromPatch(patch) {
     }
   }
   return added;
+}
+function maskStringsAndComments(addedLines, filename) {
+  const ext = (0, import_node_path2.extname)(filename).toLowerCase();
+  const usesHashComment = HASH_COMMENT_EXTENSIONS.has(ext);
+  let inBlockComment = false;
+  let inBacktick = false;
+  let tripleQuote = null;
+  let prevLineNumber = -1;
+  const maskedLines = [];
+  for (const entry of addedLines) {
+    if (prevLineNumber !== -1 && entry.lineNumber !== prevLineNumber + 1) {
+      inBlockComment = false;
+      inBacktick = false;
+      tripleQuote = null;
+    }
+    prevLineNumber = entry.lineNumber;
+    const line = entry.content;
+    const out = new Array(line.length).fill(" ");
+    let inSingleQuote = false;
+    let inDoubleQuote = false;
+    let i = 0;
+    while (i < line.length) {
+      const ch = line[i];
+      const next = line[i + 1] ?? "";
+      const next3 = line.slice(i, i + 3);
+      if (inBlockComment) {
+        if (ch === "*" && next === "/") {
+          inBlockComment = false;
+          i += 2;
+        } else {
+          i += 1;
+        }
+        continue;
+      }
+      if (tripleQuote) {
+        if (ch === "\\") {
+          i += 2;
+        } else if (next3 === tripleQuote) {
+          tripleQuote = null;
+          i += 3;
+        } else {
+          i += 1;
+        }
+        continue;
+      }
+      if (inBacktick) {
+        if (ch === "\\") {
+          i += 2;
+        } else if (ch === "`") {
+          inBacktick = false;
+          i += 1;
+        } else {
+          i += 1;
+        }
+        continue;
+      }
+      if (inSingleQuote) {
+        if (ch === "\\") {
+          i += 2;
+        } else if (ch === "'") {
+          inSingleQuote = false;
+          i += 1;
+        } else {
+          i += 1;
+        }
+        continue;
+      }
+      if (inDoubleQuote) {
+        if (ch === "\\") {
+          i += 2;
+        } else if (ch === '"') {
+          inDoubleQuote = false;
+          i += 1;
+        } else {
+          i += 1;
+        }
+        continue;
+      }
+      if (usesHashComment && ch === "#") {
+        break;
+      }
+      if (!usesHashComment && ch === "/" && next === "/") {
+        break;
+      }
+      if (!usesHashComment && ch === "/" && next === "*") {
+        inBlockComment = true;
+        i += 2;
+        continue;
+      }
+      if (usesHashComment && (next3 === '"""' || next3 === "'''")) {
+        tripleQuote = next3;
+        i += 3;
+        continue;
+      }
+      if (!usesHashComment && ch === "`") {
+        inBacktick = true;
+        i += 1;
+        continue;
+      }
+      if (ch === "'") {
+        inSingleQuote = true;
+        i += 1;
+        continue;
+      }
+      if (ch === '"') {
+        inDoubleQuote = true;
+        i += 1;
+        continue;
+      }
+      out[i] = ch;
+      i += 1;
+    }
+    maskedLines.push(out.join(""));
+  }
+  return maskedLines;
 }
 function isCommentLine(content) {
   const trimmed = content.trim();
@@ -26781,12 +26943,22 @@ function scanPullRequestDiff(files, options) {
       continue;
     }
     const addedLines = extractAddedLinesFromPatch(file.patch);
-    for (const entry of addedLines) {
-      if (isCommentLine(entry.content)) {
+    const codeOnlyLines = maskStringsAndComments(addedLines, file.filename);
+    for (let idx = 0; idx < addedLines.length; idx += 1) {
+      const entry = addedLines[idx];
+      const codeOnly = codeOnlyLines[idx] ?? "";
+      const prevEntry = idx > 0 ? addedLines[idx - 1] : null;
+      if (INLINE_IGNORE_REGEX.test(entry.content)) {
+        continue;
+      }
+      if (prevEntry && prevEntry.lineNumber === entry.lineNumber - 1 && NEXT_LINE_IGNORE_REGEX.test(prevEntry.content)) {
+        continue;
+      }
+      if (codeOnly.trim().length === 0) {
         continue;
       }
       for (const pattern of SLEEP_PATTERNS) {
-        const match = entry.content.match(pattern.regex);
+        const match = codeOnly.match(pattern.regex);
         if (!match) {
           continue;
         }
@@ -26807,9 +26979,12 @@ function scanPullRequestDiff(files, options) {
         });
         break;
       }
-      if (!MOCK_CONTEXT_HINT.test(entry.content)) {
-        const netMatch = entry.content.match(NETWORK_CALL_REGEX);
-        if (netMatch) {
+      if (!MOCK_CONTEXT_HINT.test(codeOnly)) {
+        for (const netMatch of entry.content.matchAll(NETWORK_CALL_REGEX)) {
+          const matchIndex = netMatch.index ?? -1;
+          if (matchIndex < 0 || codeOnly[matchIndex] === " ") {
+            continue;
+          }
           const host = (netMatch[1] ?? "").split(":")[0].toLowerCase();
           if (host && !LOCAL_OR_MOCK_HOSTS.has(host) && !host.endsWith(".local")) {
             findings.push({
@@ -26821,6 +26996,7 @@ function scanPullRequestDiff(files, options) {
               suggestion: "Mock external HTTP dependencies (e.g., MSW, nock, responses, httptest) so CI runs stay fast and deterministic.",
               snippet: entry.content.trim().slice(0, 120)
             });
+            break;
           }
         }
       }
@@ -26975,8 +27151,9 @@ function renderMarkdownReport(report) {
   if (report.ci.currentRun && report.ci.currentRun.jobs.length > 0) {
     const run2 = report.ci.currentRun;
     const base = report.ci.baseline;
-    const computeDeltaText = base ? `${formatSignedDelta(base.durationDeltaSec, "s")} (${formatSignedDelta(base.durationDeltaPct, "%")}) vs \`${base.baseBranch}\` avg (${formatDurationSec(base.avgDurationSec)}, n=${base.sampleCount})` : "Sum across completed jobs (no baseline yet)";
-    const wallClockDeltaText = base ? `${formatSignedDelta(base.wallClockDeltaSec, "s")} vs \`${base.baseBranch}\` avg (${formatDurationSec(base.avgWallClockSec)})` : "Earliest start to latest completion";
+    const baseLabel = base?.source === "recent-prs" ? "recent PRs avg" : base ? `\`${base.baseBranch}\` avg` : "";
+    const computeDeltaText = base ? `${formatSignedDelta(base.durationDeltaSec, "s")} (${formatSignedDelta(base.durationDeltaPct, "%")}) vs ${baseLabel} (${formatDurationSec(base.avgDurationSec)}, n=${base.sampleCount})` : "Sum across completed jobs (no baseline yet)";
+    const wallClockDeltaText = base ? `${formatSignedDelta(base.wallClockDeltaSec, "s")} vs ${baseLabel} (${formatDurationSec(base.avgWallClockSec)})` : "Earliest start to latest completion";
     const billedDeltaText = base ? `${formatSignedDelta(base.billedMinutesDelta, " min")} vs avg (${base.avgBilledMinutes} min)` : "Rounded up per job";
     const costDeltaText = base ? `${formatUsd(base.costDeltaUsd, true)} vs avg (${formatUsd(base.avgCostUsd)})` : "Standard runner estimate";
     kpiRows.push(
@@ -27172,6 +27349,67 @@ async function resolveEventTarget(octokit, config) {
     baseBranch: config.baseBranch || prPayload?.base?.ref || "main"
   };
 }
+var GRAPHQL_BLOB_BATCH_SIZE = 50;
+var HEX_SHA_REGEX = /^[0-9a-f]{40}$/i;
+async function fetchBlobSizesBatch(octokit, owner, repo, shas) {
+  const sizes = /* @__PURE__ */ new Map();
+  const uniqueShas = Array.from(new Set(shas.filter((s) => HEX_SHA_REGEX.test(s))));
+  if (uniqueShas.length === 0) {
+    return sizes;
+  }
+  if (typeof octokit.graphql === "function") {
+    let graphqlSucceeded = true;
+    for (let offset = 0; offset < uniqueShas.length; offset += GRAPHQL_BLOB_BATCH_SIZE) {
+      const batch = uniqueShas.slice(offset, offset + GRAPHQL_BLOB_BATCH_SIZE);
+      const varDecls = batch.map((_, idx) => `$oid${idx}: GitObjectID!`).join(", ");
+      const fields = batch.map((_, idx) => `f${idx}: object(oid: $oid${idx}) { ... on Blob { byteSize } }`).join("\n      ");
+      const query = `query($owner: String!, $repo: String!, ${varDecls}) {
+  repository(owner: $owner, name: $repo) {
+      ${fields}
+  }
+}`;
+      const variables = { owner, repo };
+      batch.forEach((sha, idx) => {
+        variables[`oid${idx}`] = sha;
+      });
+      try {
+        const res = await octokit.graphql(query, variables);
+        const repoData = res?.repository ?? {};
+        batch.forEach((sha, idx) => {
+          const byteSize = repoData[`f${idx}`]?.byteSize;
+          if (typeof byteSize === "number" && byteSize >= 0) {
+            sizes.set(sha, byteSize);
+          }
+        });
+      } catch (err) {
+        core.debug(`GraphQL byteSize batch query failed, falling back to REST getBlob: ${String(err)}`);
+        graphqlSucceeded = false;
+        break;
+      }
+    }
+    if (graphqlSucceeded) {
+      return sizes;
+    }
+  }
+  const missing = uniqueShas.filter((sha) => !sizes.has(sha));
+  const concurrency = 5;
+  for (let i = 0; i < missing.length; i += concurrency) {
+    const chunk = missing.slice(i, i + concurrency);
+    await Promise.all(
+      chunk.map(async (sha) => {
+        try {
+          const blob = await octokit.rest.git.getBlob({ owner, repo, file_sha: sha });
+          if (typeof blob.data.size === "number" && blob.data.size >= 0) {
+            sizes.set(sha, blob.data.size);
+          }
+        } catch (err) {
+          core.debug(`REST getBlob failed for sha ${sha}: ${String(err)}`);
+        }
+      })
+    );
+  }
+  return sizes;
+}
 async function fetchPrDiffFiles(octokit, owner, repo, prNumber) {
   const rawFiles = await octokit.paginate(octokit.rest.pulls.listFiles, {
     owner,
@@ -27179,33 +27417,16 @@ async function fetchPrDiffFiles(octokit, owner, repo, prNumber) {
     pull_number: prNumber,
     per_page: 100
   });
-  const files = [];
-  for (const f of rawFiles) {
-    let sizeBytes;
-    if (f.status !== "removed" && isFixtureOrSnapshotFile(f.filename) && f.sha) {
-      try {
-        const blob = await octokit.rest.git.getBlob({
-          owner,
-          repo,
-          file_sha: f.sha
-        });
-        if (typeof blob.data.size === "number" && blob.data.size >= 0) {
-          sizeBytes = blob.data.size;
-        }
-      } catch (err) {
-        core.debug(`Could not fetch blob size for fixture "${f.filename}": ${String(err)}`);
-      }
-    }
-    files.push({
-      filename: f.filename,
-      status: f.status,
-      additions: f.additions,
-      deletions: f.deletions,
-      patch: f.patch,
-      sizeBytes
-    });
-  }
-  return files;
+  const fixtureShas = rawFiles.filter((f) => f.status !== "removed" && isFixtureOrSnapshotFile(f.filename) && f.sha).map((f) => f.sha);
+  const blobSizes = await fetchBlobSizesBatch(octokit, owner, repo, fixtureShas);
+  return rawFiles.map((f) => ({
+    filename: f.filename,
+    status: f.status,
+    additions: f.additions,
+    deletions: f.deletions,
+    patch: f.patch,
+    sizeBytes: f.status !== "removed" && isFixtureOrSnapshotFile(f.filename) && f.sha ? blobSizes.get(f.sha) : void 0
+  }));
 }
 async function upsertPrComment(octokit, owner, repo, prNumber, body) {
   const comments = await octokit.paginate(octokit.rest.issues.listComments, {
@@ -27267,6 +27488,11 @@ async function run() {
       slowTestThresholdMs: config.slowTestThresholdMs,
       topSlowTests: config.topSlowTests
     }) : null;
+    if (config.testReportPaths.length > 0 && !testSummary) {
+      const zeroMatchMsg = `Configured \`test-report-paths\` (${config.testReportPaths.join(", ")}) matched 0 readable test report files.`;
+      core.warning(zeroMatchMsg);
+      ciResult.notes.push(zeroMatchMsg);
+    }
     let bloatResult = null;
     if (config.enableBloatScan && octokit && prNumber) {
       try {
@@ -27339,6 +27565,7 @@ if (require.main === module) {
 }
 // Annotate the CommonJS export names for ESM import in node:
 0 && (module.exports = {
+  fetchBlobSizesBatch,
   fetchPrDiffFiles,
   readConfigFromInputs,
   resolveEventTarget,

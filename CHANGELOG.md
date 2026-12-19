@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-19
+
+### Fixed
+- **String-literal false positives in static bloat scanner**: Masked single-line strings, template literals, Python triple-quoted strings, and comments before checking `hardcoded-sleep` and `unmocked-network`, eliminating false positives on test fixtures/assertions containing code strings.
+- **Inline ignore directives**: Added `ci-bloat-guard-ignore` and `ci-bloat-guard-ignore-next-line` comment support.
+- **Batched GraphQL `byteSize` lookup**: Replaced sequential REST `getBlob` calls with batched GraphQL `Blob.byteSize` queries (no base64 content downloads), keeping concurrent REST fallback.
+- **Workflow jobs pagination**: Paginates `listJobsForWorkflowRun` beyond 100 jobs for large matrix workflows.
+- **PR-only workflow baseline fallback**: Falls back to recent successful `pull_request` runs when a workflow never runs on base-branch pushes.
+- **Zero-match test report warnings**: Surfaces an explicit warning and report note when `test-report-paths` / `--reports` matches zero readable report files.
+- **Package & build alignment**: Included full `dist/` in `package.json` `files`, bumped Action esbuild target to `node24` and `@types/node` to `^24`, added `setup-node` to `release.yml`, and upgraded workflow actions to `v5`.
+
 ## [0.2.0] - 2026-12-19
 
 ### Fixed

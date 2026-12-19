@@ -66,6 +66,7 @@ export interface RunCostSummary {
 
 export interface BaselineComparison {
   baseBranch: string;
+  source: 'base-branch' | 'recent-prs';
   sampleCount: number;
   avgDurationSec: number;
   avgWallClockSec: number;

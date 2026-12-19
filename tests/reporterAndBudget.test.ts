@@ -29,6 +29,7 @@ describe('budget and reporter', () => {
       },
       baseline: {
         baseBranch: 'main',
+        source: 'base-branch' as const,
         sampleCount: 5,
         avgDurationSec: 120,
         avgWallClockSec: 100,

@@ -2,6 +2,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { fetchPrDiffFiles, readConfigFromInputs, upsertPrComment } from '../src/index';
 import { STICKY_COMMENT_MARKER } from '../src/reporter';
 
+const SHA_A = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+const SHA_B = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+const SHA_C = 'cccccccccccccccccccccccccccccccccccccccc';
+
 describe('index helpers', () => {
   const originalEnv = { ...process.env };
 
@@ -21,8 +25,13 @@ describe('index helpers', () => {
     expect(config.enableBloatScan).toBe(true);
   });
 
-  it('fetchPrDiffFiles fetches exact blob size for fixture/snapshot files in workflow_run mode', async () => {
-    const getBlob = vi.fn().mockResolvedValue({ data: { size: 256 * 1024 } });
+  it('fetchPrDiffFiles batches fixture sizes via GraphQL byteSize without downloading blob contents', async () => {
+    const graphql = vi.fn().mockResolvedValue({
+      repository: {
+        f0: { byteSize: 256 * 1024 },
+      },
+    });
+    const getBlob = vi.fn();
     const paginate = vi.fn().mockResolvedValue([
       {
         filename: 'tests/__snapshots__/huge.snap',
@@ -30,7 +39,7 @@ describe('index helpers', () => {
         additions: 2,
         deletions: 1,
         patch: '@@ -1,1 +1,2 @@\n+minor tweak',
-        sha: 'abc123blob',
+        sha: SHA_A,
       },
       {
         filename: 'src/app.ts',
@@ -38,18 +47,19 @@ describe('index helpers', () => {
         additions: 5,
         deletions: 0,
         patch: '@@ -1,0 +1,5 @@\n+export const x = 1;',
-        sha: 'def456blob',
+        sha: SHA_B,
       },
       {
         filename: 'tests/fixtures/deleted.json',
         status: 'removed',
         additions: 0,
         deletions: 100,
-        sha: 'ghi789blob',
+        sha: SHA_C,
       },
     ]);
 
     const fakeOctokit = {
+      graphql,
       paginate,
       rest: {
         pulls: { listFiles: vi.fn() },
@@ -58,15 +68,39 @@ describe('index helpers', () => {
     } as unknown as Parameters<typeof fetchPrDiffFiles>[0];
 
     const files = await fetchPrDiffFiles(fakeOctokit, 'acme', 'repo', 42);
-    expect(getBlob).toHaveBeenCalledTimes(1);
-    expect(getBlob).toHaveBeenCalledWith({
-      owner: 'acme',
-      repo: 'repo',
-      file_sha: 'abc123blob',
-    });
+    expect(graphql).toHaveBeenCalledTimes(1);
+    expect(getBlob).not.toHaveBeenCalled();
     expect(files[0].sizeBytes).toBe(256 * 1024);
     expect(files[1].sizeBytes).toBeUndefined();
     expect(files[2].sizeBytes).toBeUndefined();
+  });
+
+  it('fetchPrDiffFiles falls back to REST getBlob when GraphQL fails', async () => {
+    const graphql = vi.fn().mockRejectedValue(new Error('GraphQL unavailable'));
+    const getBlob = vi.fn().mockResolvedValue({ data: { size: 150 * 1024 } });
+    const paginate = vi.fn().mockResolvedValue([
+      {
+        filename: 'tests/fixtures/big.json',
+        status: 'added',
+        additions: 10,
+        deletions: 0,
+        sha: SHA_A,
+      },
+    ]);
+
+    const fakeOctokit = {
+      graphql,
+      paginate,
+      rest: {
+        pulls: { listFiles: vi.fn() },
+        git: { getBlob },
+      },
+    } as unknown as Parameters<typeof fetchPrDiffFiles>[0];
+
+    const files = await fetchPrDiffFiles(fakeOctokit, 'acme', 'repo', 42);
+    expect(graphql).toHaveBeenCalledTimes(1);
+    expect(getBlob).toHaveBeenCalledTimes(1);
+    expect(files[0].sizeBytes).toBe(150 * 1024);
   });
 
   it('upsertPrComment updates existing sticky comment when marker is present', async () => {

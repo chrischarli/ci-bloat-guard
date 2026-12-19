@@ -89,12 +89,19 @@ export function renderMarkdownReport(report: GuardReport): string {
     const run = report.ci.currentRun;
     const base = report.ci.baseline;
 
+    const baseLabel =
+      base?.source === 'recent-prs'
+        ? 'recent PRs avg'
+        : base
+          ? `\`${base.baseBranch}\` avg`
+          : '';
+
     const computeDeltaText = base
-      ? `${formatSignedDelta(base.durationDeltaSec, 's')} (${formatSignedDelta(base.durationDeltaPct, '%')}) vs \`${base.baseBranch}\` avg (${formatDurationSec(base.avgDurationSec)}, n=${base.sampleCount})`
+      ? `${formatSignedDelta(base.durationDeltaSec, 's')} (${formatSignedDelta(base.durationDeltaPct, '%')}) vs ${baseLabel} (${formatDurationSec(base.avgDurationSec)}, n=${base.sampleCount})`
       : 'Sum across completed jobs (no baseline yet)';
 
     const wallClockDeltaText = base
-      ? `${formatSignedDelta(base.wallClockDeltaSec, 's')} vs \`${base.baseBranch}\` avg (${formatDurationSec(base.avgWallClockSec)})`
+      ? `${formatSignedDelta(base.wallClockDeltaSec, 's')} vs ${baseLabel} (${formatDurationSec(base.avgWallClockSec)})`
       : 'Earliest start to latest completion';
 
     const billedDeltaText = base
