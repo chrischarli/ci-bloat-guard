@@ -26451,9 +26451,17 @@ function globToRegExp(pattern) {
   regexStr += "$";
   return new RegExp(regexStr);
 }
-function walkFiles(dir, ignoreDirs = /* @__PURE__ */ new Set(["node_modules", ".git", "dist"])) {
+var IGNORED_DIRS = /* @__PURE__ */ new Set(["node_modules", ".git", "dist"]);
+function staticGlobPrefix(pattern) {
+  const normalized = pattern.replace(/\\/g, "/").replace(/^\.\//, "");
+  const firstMeta = normalized.search(/[*?{]/);
+  const staticPart = firstMeta === -1 ? normalized : normalized.slice(0, firstMeta);
+  const lastSlash = staticPart.lastIndexOf("/");
+  return lastSlash === -1 ? "" : staticPart.slice(0, lastSlash + 1);
+}
+function walkFiles(dir, ignoreDirs = IGNORED_DIRS) {
   const results = [];
-  if (!(0, import_node_fs.existsSync)(dir)) {
+  if (!(0, import_node_fs.existsSync)(dir) || !(0, import_node_fs.statSync)(dir).isDirectory()) {
     return results;
   }
   for (const entry of (0, import_node_fs.readdirSync)(dir, { withFileTypes: true })) {
@@ -26470,7 +26478,7 @@ function walkFiles(dir, ignoreDirs = /* @__PURE__ */ new Set(["node_modules", ".
 }
 function resolveReportFiles(patterns, cwd = process.cwd()) {
   const resolved = /* @__PURE__ */ new Set();
-  let allFilesCache = null;
+  const walkCache = /* @__PURE__ */ new Map();
   for (const rawPattern of patterns) {
     const trimmed = rawPattern.trim();
     if (!trimmed) {
@@ -26485,11 +26493,19 @@ function resolveReportFiles(patterns, cwd = process.cwd()) {
         }
         continue;
       }
-      if (!allFilesCache) {
-        allFilesCache = walkFiles(cwd);
+      const prefix = staticGlobPrefix(pattern);
+      const prefixSegments = prefix.split("/").filter(Boolean);
+      if (prefixSegments.some((segment) => IGNORED_DIRS.has(segment))) {
+        continue;
+      }
+      const walkRoot = prefix ? (0, import_node_path.resolve)(cwd, prefix) : cwd;
+      let files = walkCache.get(walkRoot);
+      if (!files) {
+        files = walkFiles(walkRoot);
+        walkCache.set(walkRoot, files);
       }
       const regex = globToRegExp(pattern);
-      for (const filePath of allFilesCache) {
+      for (const filePath of files) {
         const rel = (0, import_node_path.relative)(cwd, filePath).replace(/\\/g, "/");
         if (regex.test(rel)) {
           resolved.add(filePath);
