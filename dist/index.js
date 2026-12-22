@@ -26747,6 +26747,7 @@ function maskStringsAndComments(addedLines, filename) {
   const usesHashComment = HASH_COMMENT_EXTENSIONS.has(ext);
   let inBlockComment = false;
   let inBacktick = false;
+  let templateBraceStack = [];
   let tripleQuote = null;
   let prevLineNumber = -1;
   const maskedLines = [];
@@ -26754,6 +26755,7 @@ function maskStringsAndComments(addedLines, filename) {
     if (prevLineNumber !== -1 && entry.lineNumber !== prevLineNumber + 1) {
       inBlockComment = false;
       inBacktick = false;
+      templateBraceStack = [];
       tripleQuote = null;
     }
     prevLineNumber = entry.lineNumber;
@@ -26788,6 +26790,10 @@ function maskStringsAndComments(addedLines, filename) {
       }
       if (inBacktick) {
         if (ch === "\\") {
+          i += 2;
+        } else if (ch === "$" && next === "{") {
+          templateBraceStack.push(0);
+          inBacktick = false;
           i += 2;
         } else if (ch === "`") {
           inBacktick = false;
@@ -26834,6 +26840,20 @@ function maskStringsAndComments(addedLines, filename) {
         tripleQuote = next3;
         i += 3;
         continue;
+      }
+      if (!usesHashComment && templateBraceStack.length > 0) {
+        if (ch === "{") {
+          templateBraceStack[templateBraceStack.length - 1] += 1;
+        } else if (ch === "}") {
+          const depth = templateBraceStack[templateBraceStack.length - 1];
+          if (depth === 0) {
+            templateBraceStack.pop();
+            inBacktick = true;
+            i += 1;
+            continue;
+          }
+          templateBraceStack[templateBraceStack.length - 1] = depth - 1;
+        }
       }
       if (!usesHashComment && ch === "`") {
         inBacktick = true;
