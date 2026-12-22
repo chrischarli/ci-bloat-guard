@@ -221,13 +221,21 @@ export async function fetchBlobSizesBatch(
   return sizes;
 }
 
+type PrDiffFileItem = Awaited<
+  ReturnType<ReturnType<typeof github.getOctokit>['rest']['pulls']['listFiles']>
+>['data'][number];
+
+type IssueCommentItem = Awaited<
+  ReturnType<ReturnType<typeof github.getOctokit>['rest']['issues']['listComments']>
+>['data'][number];
+
 export async function fetchPrDiffFiles(
   octokit: ReturnType<typeof github.getOctokit>,
   owner: string,
   repo: string,
   prNumber: number
 ): Promise<PullRequestDiffFile[]> {
-  const rawFiles = await octokit.paginate(octokit.rest.pulls.listFiles, {
+  const rawFiles: PrDiffFileItem[] = await octokit.paginate(octokit.rest.pulls.listFiles, {
     owner,
     repo,
     pull_number: prNumber,
@@ -235,8 +243,9 @@ export async function fetchPrDiffFiles(
   });
 
   const fixtureShas = rawFiles
-    .filter((f) => f.status !== 'removed' && isFixtureOrSnapshotFile(f.filename) && f.sha)
-    .map((f) => f.sha);
+    .filter((f) => f.status !== 'removed' && isFixtureOrSnapshotFile(f.filename))
+    .map((f) => f.sha)
+    .filter((sha): sha is string => typeof sha === 'string' && sha.length > 0);
 
   const blobSizes = await fetchBlobSizesBatch(octokit, owner, repo, fixtureShas);
 
@@ -260,7 +269,7 @@ export async function upsertPrComment(
   prNumber: number,
   body: string
 ): Promise<void> {
-  const comments = await octokit.paginate(octokit.rest.issues.listComments, {
+  const comments: IssueCommentItem[] = await octokit.paginate(octokit.rest.issues.listComments, {
     owner,
     repo,
     issue_number: prNumber,
