@@ -1,6 +1,7 @@
 import * as core from '@actions/core';
 import * as github from '@actions/github';
 import {
+  BloatFinding,
   CiAnalysisResult,
   ExecutionMode,
   GuardConfig,
@@ -296,6 +297,31 @@ export async function upsertPrComment(
   }
 }
 
+export function emitBloatAnnotations(
+  findings: BloatFinding[],
+  maxAnnotations = 10,
+  sink: Pick<typeof core, 'warning' | 'notice'> = core
+): void {
+  const limit = Math.max(0, maxAnnotations);
+  for (const finding of findings.slice(0, limit)) {
+    const hasFile = Boolean(finding.file) && !finding.file.startsWith('(');
+    const props: core.AnnotationProperties = {
+      title: `CI Bloat Guard (${finding.ruleId})`,
+      ...(hasFile ? { file: finding.file } : {}),
+      ...(hasFile && finding.line ? { startLine: finding.line } : {}),
+    };
+    const text = finding.suggestion
+      ? `${finding.message} ${finding.suggestion}`
+      : finding.message;
+
+    if (finding.severity === 'low') {
+      sink.notice(text, props);
+    } else {
+      sink.warning(text, props);
+    }
+  }
+}
+
 export async function run(): Promise<void> {
   try {
     const config = readConfigFromInputs();
@@ -356,6 +382,7 @@ export async function run(): Promise<void> {
           minTestLinesForRatio: config.minTestLinesForRatio,
           cwd: process.cwd(),
         });
+        emitBloatAnnotations(bloatResult.findings);
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         core.warning(`Failed to scan PR #${prNumber} diff for test bloat: ${msg}`);
