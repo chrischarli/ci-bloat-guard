@@ -125,6 +125,28 @@ describe('bloatScanner', () => {
     expect(masked[1]).not.toContain('done');
   });
 
+  it('flags sleeps and network calls inside template literal interpolations', () => {
+    const result = scanPullRequestDiff(
+      [
+        {
+          filename: 'tests/interpolation.test.ts',
+          status: 'modified',
+          additions: 2,
+          deletions: 0,
+          patch: `@@ -1,0 +1,2 @@
++const a = \`waited \${await page.waitForTimeout(3000)}\`;
++const b = \`body \${await fetch("https://api.stripe.com/v1/charges")}\`;`,
+        },
+      ],
+      { maxFixtureKb: 100, maxTestToSrcRatio: 5, minTestLinesForRatio: 150 }
+    );
+
+    expect(result.findings.map((f) => [f.ruleId, f.line])).toEqual([
+      ['hardcoded-sleep', 1],
+      ['unmocked-network', 2],
+    ]);
+  });
+
   it('flags hardcoded sleeps and unmocked external HTTP calls in test files while ignoring localhost', () => {
     const files: PullRequestDiffFile[] = [
       {
