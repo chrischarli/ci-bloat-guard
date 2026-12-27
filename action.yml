@@ -27,7 +27,7 @@ inputs:
     required: false
     default: '5'
   test-report-paths:
-    description: 'Comma or newline-separated paths/globs to JUnit XML, Jest/Vitest JSON, Go test JSONL or Playwright JSON test reports.'
+    description: 'Comma or newline-separated paths/globs to JUnit XML, Jest/Vitest JSON, Go test JSONL, Playwright JSON, CTRF JSON or Rust libtest JSONL test reports.'
     required: false
     default: ''
   slow-test-threshold-ms:

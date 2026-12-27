@@ -35,7 +35,7 @@ Usage:
 
 Options:
   --base <ref>                 Git base ref to diff against (default: HEAD)
-  --reports <paths>            Comma-separated JUnit XML or Jest/Vitest JSON report paths/globs
+  --reports <paths>            Comma-separated paths/globs for XML, JSON, or JSONL test reports
   --slow-ms <ms>               Slow test threshold in ms (default: 2000)
   --max-fixture-kb <kb>        Fixture/snapshot size warning limit in KB (default: 100)
   --max-bloat-findings <n>     Exit code 1 if high-severity findings exceed <n> (default: -1, disabled)

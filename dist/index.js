@@ -31405,11 +31405,52 @@ function playwrightCases(suites) {
   for (const suite of suites) visit(suite, []);
   return cases;
 }
+function ctrfCases(tests) {
+  const cases = [];
+  for (const test of tests) {
+    if (!test || typeof test.name !== "string" || !test.name || !["passed", "failed", "skipped", "pending", "other"].includes(test.status)) continue;
+    const file = typeof test.filePath === "string" ? test.filePath : void 0;
+    const suite = Array.isArray(test.suite) ? test.suite.join(" > ") : test.suite;
+    cases.push({
+      name: test.name,
+      suite: typeof suite === "string" && suite || file || "unknown-suite",
+      file,
+      durationMs: typeof test.duration === "number" && Number.isFinite(test.duration) && test.duration >= 0 ? Math.round(test.duration) : 0,
+      // The leaderboard has no separate pending or indeterminate outcome.
+      status: test.status === "passed" || test.status === "failed" ? test.status : "skipped"
+    });
+  }
+  return cases;
+}
+function rustCases(lines) {
+  const cases = [];
+  for (const line of lines) {
+    if (!line.trim()) continue;
+    const { type, event, name, exec_time: seconds } = JSON.parse(line);
+    if (type !== "test" || typeof name !== "string" || !name || !["ok", "failed", "ignored"].includes(event)) continue;
+    const duration = typeof seconds === "number" ? seconds * 1e3 : 0;
+    const separator = name.lastIndexOf("::");
+    cases.push({
+      name,
+      suite: separator > 0 ? name.slice(0, separator) : "libtest",
+      durationMs: Number.isFinite(duration) && duration > 0 ? Math.round(duration) : 0,
+      status: event === "ok" ? "passed" : event === "failed" ? "failed" : "skipped"
+    });
+  }
+  return cases;
+}
 function parseJsonReport(content) {
   const trimmed = content.trim();
   const newline = trimmed.indexOf("\n");
   const first = newline < 0 ? trimmed : trimmed.slice(0, newline).trimEnd();
-  if (first.endsWith("}") && typeof JSON.parse(first)?.Action === "string") {
+  let header;
+  if (first.endsWith("}")) {
+    try {
+      header = JSON.parse(first);
+    } catch {
+    }
+  }
+  if (typeof header?.Action === "string") {
     const cases = [];
     for (const line of trimmed.split("\n")) {
       if (!line.trim()) continue;
@@ -31424,9 +31465,14 @@ function parseJsonReport(content) {
     }
     return cases;
   }
-  const report = JSON.parse(content);
-  if (!report.testResults && Array.isArray(report.suites)) return playwrightCases(report.suites);
-  return jestCases(report);
+  if ((header?.type === "suite" || header?.type === "test") && typeof header.event === "string") {
+    return rustCases(trimmed.split("\n"));
+  }
+  const report = newline < 0 && header ? header : JSON.parse(content);
+  if (report.testResults) return jestCases(report);
+  if (Array.isArray(report.suites)) return playwrightCases(report.suites);
+  if (Array.isArray(report.results?.tests)) return ctrfCases(report.results.tests);
+  return [];
 }
 function parseTestReports(options) {
   const files = resolveReportFiles(options.patterns, options.cwd);

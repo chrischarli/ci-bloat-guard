@@ -13,7 +13,7 @@ AI coding agents accelerate pull request volume—but they also frequently intro
 **`ci-bloat-guard`** is a zero-config GitHub Action (`node24`) and local CLI that inspects every pull request across three dimensions and posts a single sticky summary comment:
 
 1. **CI Cost & Duration Baseline Comparison** — Compares PR **total job compute**, **end-to-end wall-clock duration**, GitHub's per-job rounded-up billable minutes, and estimated compute cost against the rolling average of recent successful runs on your base branch (`main`).
-2. **Slow Test Leaderboard** — Parses **JUnit XML** (pytest, Go `gotestsum`, Rust `nextest`, Maven, Gradle, Vitest/Jest JUnit), **Jest / Vitest JSON**, **Go test JSON** and **Playwright JSON** reports (with brace globs like `reports/*.{xml,json,jsonl}`) to pinpoint the slowest tests and surface test failures immediately.
+2. **Slow Test Leaderboard** — Parses **JUnit XML** (pytest, Go `gotestsum`, Rust `nextest`, Maven, Gradle, Vitest/Jest JUnit), **Jest / Vitest JSON**, **Go test JSON**, **Playwright JSON**, **CTRF JSON** and **Rust libtest JSONL** reports (with brace globs like `reports/*.{xml,json,jsonl}`) to pinpoint the slowest tests and surface test failures immediately.
 3. **AI Test Bloat Static Scanner** — Scans only newly added PR diff lines (plus exact Git blob sizes for fixtures/snapshots in `workflow_run` mode) to catch:
    - Hardcoded delays (`time.sleep`, `asyncio.sleep`, `Thread.sleep`, `page.waitForTimeout`, `cy.wait(<ms>)`, `setTimeout >= 500ms`)
    - Unmocked external HTTP calls in tests (`fetch`, `axios`, `requests`, `httpx`, `http.Get`)
@@ -24,9 +24,13 @@ AI coding agents accelerate pull request volume—but they also frequently intro
 
 ---
 
-## Go and Playwright reports
+## Native JSON test reports
 
 Save Go events with `go test -json ./... > reports/go.jsonl` or a Playwright report with `npx playwright test --reporter=json > reports/playwright.json`. Include these files in the report paths. Go package summaries are excluded. Playwright retries count as one test with the reported outcome (or the last attempt’s status if the outcome is absent) and the combined duration of all attempts.
+
+CTRF reports use `results.tests[]` with durations in milliseconds. Suite hierarchies and file paths are retained. The leaderboard groups CTRF's `pending` and `other` outcomes with skipped tests rather than reporting a pass or failure.
+
+For Rust libtest, capture the JSON event stream with `cargo +nightly test --tests -- -Z unstable-options --format json --report-time > reports/rust.jsonl`. Only completed test events count; their `exec_time` is converted from seconds to milliseconds. Tests without timing information count with zero duration.
 
 ## Live PR Comment Preview
 
@@ -183,7 +187,7 @@ Once installed globally, run `ci-bloat-guard --base origin/main` in any Git repo
 | `workflow-name` | `''` | Optional display override for the analyzed workflow name. |
 | `base-branch` | PR base branch | Branch used to calculate rolling baseline CI metrics. |
 | `baseline-runs` | `5` | Number of recent successful base-branch runs to average (`0` disables baseline lookup). |
-| `test-report-paths` | `''` | Comma or newline-separated paths/globs (including `{xml,json,jsonl}` braces) to JUnit XML, Jest/Vitest JSON, Go test JSONL or Playwright JSON reports. |
+| `test-report-paths` | `''` | Comma or newline-separated paths/globs (including `{xml,json,jsonl}` braces) to JUnit XML, Jest/Vitest JSON, Go test JSONL, Playwright JSON, CTRF JSON or Rust libtest JSONL reports. |
 | `slow-test-threshold-ms` | `2000` | Threshold in milliseconds to flag individual slow tests. |
 | `top-slow-tests` | `10` | Maximum number of slowest tests listed in the report. |
 | `enable-bloat-scan` | `true` | Enable static AI test bloat scanning on PR diff lines. |
