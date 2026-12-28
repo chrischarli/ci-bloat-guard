@@ -39,7 +39,11 @@ inputs:
     required: false
     default: '10'
   enable-bloat-scan:
-    description: 'Scan PR diff for AI-generated test bloat and anti-patterns (sleeps, unmocked HTTP, giant fixtures, duplicate tests).'
+    description: 'Scan PR diff for AI-generated test bloat and anti-patterns (sleeps, unmocked HTTP, giant fixtures, duplicate/assertionless tests).'
+    required: false
+    default: 'true'
+  enable-workflow-scan:
+    description: 'Scan PR changes to .github/workflows/*.{yml,yaml} for cost spikes (expensive runners, matrix explosions, removed concurrency or cache).'
     required: false
     default: 'true'
   max-fixture-kb:
