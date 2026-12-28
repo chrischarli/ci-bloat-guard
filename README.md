@@ -1,8 +1,9 @@
 # 🛡️ CI Bloat Guard
 
 [![CI](https://github.com/chrischarli/ci-bloat-guard/actions/workflows/ci.yml/badge.svg)](https://github.com/chrischarli/ci-bloat-guard/actions/workflows/ci.yml)
+[![npm version](https://img.shields.io/npm/v/ci-bloat-guard?logo=npm&color=cb3837)](https://www.npmjs.com/package/ci-bloat-guard)
+[![npm downloads](https://img.shields.io/npm/dm/ci-bloat-guard?logo=npm&color=blue)](https://www.npmjs.com/package/ci-bloat-guard)
 [![GitHub Marketplace](https://img.shields.io/badge/Marketplace-CI%20Bloat%20Guard-blue?logo=github)](https://github.com/marketplace/actions/ci-bloat-guard)
-[![GitHub Packages](https://img.shields.io/badge/GitHub%20Packages-%40chrischarli%2Fci--bloat--guard-blue?logo=npm)](https://github.com/chrischarli/ci-bloat-guard/packages)
 [![Release](https://img.shields.io/github/v/release/chrischarli/ci-bloat-guard)](https://github.com/chrischarli/ci-bloat-guard/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
@@ -151,29 +152,32 @@ jobs:
 
 ## Local CLI Usage
 
-You can scan your local branch diff (including newly created **untracked** test and fixture files) and test reports before pushing—no npm registry account or build step required:
+You can scan your local branch diff (including newly created **untracked** test, workflow YAML, and fixture files) and test reports before pushing:
 
 ```bash
-# Run directly from GitHub via npx (no global install required)
-npx github:chrischarli/ci-bloat-guard --base origin/main
+# Run directly via npx (zero install required)
+npx ci-bloat-guard --base origin/main
 
-# Pin a specific release tag and parse JUnit XML, Vitest/Jest, Go, or Playwright JSON reports
-npx github:chrischarli/ci-bloat-guard#v0.2.3 --base origin/main --reports "reports/*.{xml,json,jsonl}" --slow-ms 1500
+# Parse JUnit XML, Vitest/Jest, Go, Playwright, CTRF, or Rust libtest reports
+npx ci-bloat-guard --base origin/main --reports "reports/*.{xml,json,jsonl}" --slow-ms 1500
 
-# Fail locally (exit code 1) if any high-severity test bloat findings exist
-npx github:chrischarli/ci-bloat-guard --base origin/main --max-bloat-findings 0
+# Fail locally (exit code 1) if any high-severity test or workflow cost findings exist
+npx ci-bloat-guard --base origin/main --max-bloat-findings 0
 ```
 
 ### Install globally with `npm`
 
 ```bash
-# Option A: Install directly from GitHub (always works without auth)
+# Option A: Install from npmjs.org (recommended)
+npm install -g ci-bloat-guard
+
+# Option B: Install directly from GitHub
 npm install -g github:chrischarli/ci-bloat-guard
 
-# Option B: Install the slim pre-built npm tarball attached to each GitHub Release
-npm install -g https://github.com/chrischarli/ci-bloat-guard/releases/download/v0.2.3/ci-bloat-guard-0.2.3.tgz
+# Option C: Install the slim pre-built npm tarball attached to each GitHub Release
+npm install -g https://github.com/chrischarli/ci-bloat-guard/releases/download/v0.3.0/ci-bloat-guard-0.3.0.tgz
 
-# Option C: Install from GitHub Packages npm registry (requires GitHub token auth for npm.pkg.github.com)
+# Option D: Install from GitHub Packages npm registry (requires GitHub token auth for npm.pkg.github.com)
 npm install -g @chrischarli/ci-bloat-guard --registry=https://npm.pkg.github.com
 ```
 
