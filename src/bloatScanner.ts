@@ -67,18 +67,20 @@ const HASH_COMMENT_EXTENSIONS = new Set(['.py', '.rb', '.sh', '.bash', '.zsh', '
 const INLINE_IGNORE_REGEX = /ci-bloat-guard-ignore(?!-next-line)\b/i;
 const NEXT_LINE_IGNORE_REGEX = /ci-bloat-guard-ignore-next-line\b/i;
 
-const SLEEP_PATTERNS: Array<{ regex: RegExp; label: string }> = [
-  { regex: /\btime\.sleep\s*\(/, label: 'time.sleep()' },
-  { regex: /\basyncio\.sleep\s*\(/, label: 'asyncio.sleep()' },
-  { regex: /\bThread\.sleep\s*\(/, label: 'Thread.sleep()' },
-  { regex: /\btime\.Sleep\s*\(/, label: 'time.Sleep()' },
-  { regex: /\bpage\.waitForTimeout\s*\(/, label: 'page.waitForTimeout()' },
-  { regex: /\bcy\.wait\s*\(\s*\d+\s*\)/, label: 'cy.wait(<ms>)' },
+const SLEEP_PATTERNS: Array<{ regex: RegExp; label: string; argGroup?: number }> = [
+  { regex: /\btime\.sleep\s*\(([^)]*)\)/, label: 'time.sleep()', argGroup: 1 },
+  { regex: /\basyncio\.sleep\s*\(([^)]*)\)/, label: 'asyncio.sleep()', argGroup: 1 },
+  { regex: /\bThread\.sleep\s*\(([^)]*)\)/, label: 'Thread.sleep()', argGroup: 1 },
+  { regex: /\btime\.Sleep\s*\(([^)]*)\)/, label: 'time.Sleep()', argGroup: 1 },
+  { regex: /\bpage\.waitForTimeout\s*\(([^)]*)\)/, label: 'page.waitForTimeout()', argGroup: 1 },
+  { regex: /\bcy\.wait\s*\(\s*(\d+)\s*\)/, label: 'cy.wait(<ms>)', argGroup: 1 },
   {
     regex: /\bsetTimeout\s*\([\s\S]*,\s*(\d{3,})\s*\)/,
     label: 'setTimeout(..., >=500ms)',
   },
 ];
+
+const ZERO_DELAY_LITERAL_REGEX = /^\s*0+(?:\.0+)?[lLfF]?\s*$/;
 
 const NETWORK_CALL_REGEX =
   /\b(?:fetch|axios\.(?:get|post|put|patch|delete|request)|requests\.(?:get|post|put|patch|delete|request)|httpx\.(?:get|post|put|patch|delete|request)|http\.(?:Get|Post|Head)|urllib\.request\.urlopen)\s*\(\s*[`'"]https?:\/\/([^`'"\s/]+)/g;
@@ -558,6 +560,12 @@ export function scanPullRequestDiff(
       for (const pattern of SLEEP_PATTERNS) {
         const match = codeOnly.match(pattern.regex);
         if (!match) {
+          continue;
+        }
+        if (
+          pattern.argGroup !== undefined &&
+          ZERO_DELAY_LITERAL_REGEX.test(match[pattern.argGroup] ?? '')
+        ) {
           continue;
         }
         if (pattern.label.startsWith('setTimeout')) {

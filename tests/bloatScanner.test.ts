@@ -195,6 +195,35 @@ describe('bloatScanner', () => {
     expect(result.findings[1].line).toBe(2);
   });
 
+  it('ignores zero-delay yield calls like asyncio.sleep(0) while still flagging non-zero sleeps', () => {
+    const files: PullRequestDiffFile[] = [
+      {
+        filename: 'tests/test_async_worker.py',
+        status: 'modified',
+        additions: 6,
+        deletions: 0,
+        patch: `@@ -1,0 +1,6 @@
++await asyncio.sleep(0)
++await asyncio.sleep(0.0)
++time.sleep(0)
++await asyncio.sleep(0.5)
++time.sleep(1)
++Thread.sleep(0L)`,
+      },
+    ];
+
+    const result = scanPullRequestDiff(files, {
+      maxFixtureKb: 100,
+      maxTestToSrcRatio: 5,
+      minTestLinesForRatio: 150,
+    });
+
+    expect(result.findings.map((f) => [f.ruleId, f.line])).toEqual([
+      ['hardcoded-sleep', 4],
+      ['hardcoded-sleep', 5],
+    ]);
+  });
+
   it('excludes fixture/snapshot lines from addedTestLines while flagging oversized fixtures and duplicate test blocks', () => {
     const files: PullRequestDiffFile[] = [
       {

@@ -285,7 +285,9 @@ export async function upsertPrComment(
     per_page: 100,
   });
 
-  const existing = comments.find((c) => c.body?.includes(STICKY_COMMENT_MARKER));
+  const existing = comments.find(
+    (c) => c.user?.type === 'Bot' && c.body?.includes(STICKY_COMMENT_MARKER)
+  );
   if (existing) {
     await octokit.rest.issues.updateComment({
       owner,

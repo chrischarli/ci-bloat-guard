@@ -118,12 +118,13 @@ describe('index helpers', () => {
     expect(files[0].sizeBytes).toBe(150 * 1024);
   });
 
-  it('upsertPrComment updates existing sticky comment when marker is present', async () => {
+  it('upsertPrComment updates existing bot sticky comment and ignores human comments quoting the marker', async () => {
     const updateComment = vi.fn().mockResolvedValue({});
     const createComment = vi.fn().mockResolvedValue({ data: { id: 99 } });
     const paginate = vi.fn().mockResolvedValue([
-      { id: 10, body: 'unrelated comment' },
-      { id: 20, body: `${STICKY_COMMENT_MARKER}\nold body` },
+      { id: 10, user: { type: 'User', login: 'alice' }, body: 'unrelated comment' },
+      { id: 15, user: { type: 'User', login: 'bob' }, body: `quoting ${STICKY_COMMENT_MARKER}` },
+      { id: 20, user: { type: 'Bot', login: 'github-actions[bot]' }, body: `${STICKY_COMMENT_MARKER}\nold body` },
     ]);
 
     const fakeOctokit = {
@@ -141,6 +142,20 @@ describe('index helpers', () => {
       body: `${STICKY_COMMENT_MARKER}\nnew body`,
     });
     expect(createComment).not.toHaveBeenCalled();
+
+    // If only a human comment contains the marker, create a new comment instead of editing theirs
+    const paginateHumanOnly = vi.fn().mockResolvedValue([
+      { id: 30, user: { type: 'User', login: 'bob' }, body: `quoting ${STICKY_COMMENT_MARKER}` },
+    ]);
+    const fakeOctokit2 = {
+      paginate: paginateHumanOnly,
+      rest: {
+        issues: { listComments: vi.fn(), updateComment: vi.fn(), createComment },
+      },
+    } as unknown as Parameters<typeof upsertPrComment>[0];
+
+    await upsertPrComment(fakeOctokit2, 'acme', 'repo', 7, `${STICKY_COMMENT_MARKER}\nfresh body`);
+    expect(createComment).toHaveBeenCalledTimes(1);
   });
 
   it('emitBloatAnnotations emits inline warnings for file findings and notices for PR-wide findings', () => {
