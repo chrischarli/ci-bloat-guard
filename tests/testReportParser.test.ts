@@ -241,3 +241,30 @@ describe('native JSON reporters', () => {
     });
   });
 });
+
+it('reads pytest-json-report phases and outcomes without counting collectors', () => {
+  const cwd = mkdtempSync(join(tmpdir(), 'pytest-report-'));
+  try {
+    const options = { cwd, patterns: ['results.json'], slowTestThresholdMs: 100, topSlowTests: 5 };
+    const tests = [
+      { nodeid: 'a.py::Cart::test_tax[1]', outcome: 'passed', setup: { duration: 0.02 },
+        call: { duration: 0.15 }, teardown: { duration: 0.03 } },
+      { nodeid: 'a.py::test_setup', outcome: 'error', setup: { duration: 0.01 } },
+      { nodeid: 'a.py::test_skip', outcome: 'skipped' },
+      { nodeid: 'a.py::test_expected', outcome: 'xfailed' },
+      { nodeid: 'a.py::test_failure', outcome: 'failed' },
+      { outcome: 'passed' },
+    ];
+    const file = join(cwd, 'results.json');
+    writeFileSync(file, JSON.stringify({ tests }));
+    expect(parseTestReports(options)).toBeNull();
+    writeFileSync(file, JSON.stringify({ exitcode: 1, summary: { total: 5 }, collectors: tests, tests }));
+    const report = parseTestReports(options);
+    expect(report).toMatchObject({ totalTests: 5, failedTests: 2, skippedTests: 2, totalDurationMs: 210 });
+    expect(report?.slowestTests[0]).toMatchObject({
+      file: 'a.py', name: 'Cart::test_tax[1]', durationMs: 200, status: 'passed',
+    });
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});

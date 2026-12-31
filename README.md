@@ -42,6 +42,8 @@ Save Go events with `go test -json ./... > reports/go.jsonl` or a Playwright rep
 
 CTRF reports use `results.tests[]` with durations in milliseconds. Suite hierarchies and file paths are retained. The leaderboard groups CTRF's `pending` and `other` outcomes with skipped tests rather than reporting a pass or failure.
 
+For pytest with the pytest-json-report plugin, run `pytest --json-report --json-report-file=reports/pytest.json`. Include the JSON file in the report paths. Durations include setup, call and teardown. Expected failures count as skipped and setup errors count as failures.
+
 For Rust libtest, capture the JSON event stream with `cargo +nightly test --tests -- -Z unstable-options --format json --report-time > reports/rust.jsonl`. Only completed test events count; their `exec_time` is converted from seconds to milliseconds. Tests without timing information count with zero duration.
 
 ---

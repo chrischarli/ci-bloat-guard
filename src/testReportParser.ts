@@ -343,6 +343,37 @@ function rustCases(lines: string[]): TestCaseMetric[] {
   return cases;
 }
 
+interface PytestCase {
+  nodeid?: string;
+  outcome?: string;
+  setup?: { duration?: number };
+  call?: { duration?: number };
+  teardown?: { duration?: number };
+}
+
+function pytestCases(tests: PytestCase[]): TestCaseMetric[] {
+  const cases: TestCaseMetric[] = [];
+  for (const test of tests) {
+    if (typeof test?.nodeid !== 'string' || !test.nodeid) continue;
+    const { nodeid, outcome } = test;
+    if (!outcome || !['passed', 'failed', 'error', 'skipped', 'xfailed', 'xpassed'].includes(outcome)) continue;
+    const [file, ...parts] = nodeid.split('::');
+    const seconds = [test.setup, test.call, test.teardown].reduce((sum, phase) => {
+      const value = phase?.duration;
+      return typeof value === 'number' && Number.isFinite(value) && value > 0 ? sum + value : sum;
+    }, 0);
+    cases.push({
+      name: parts.join('::') || nodeid,
+      suite: file,
+      file,
+      durationMs: Math.round(seconds * 1000),
+      status: outcome === 'failed' || outcome === 'error' ? 'failed'
+        : outcome === 'skipped' || outcome === 'xfailed' ? 'skipped' : 'passed',
+    });
+  }
+  return cases;
+}
+
 function parseJsonReport(content: string): TestCaseMetric[] {
   // Go and libtest write one event per line. A pretty-printed report can
   // also end its first line with '}' without that line being a complete event.
@@ -379,6 +410,9 @@ function parseJsonReport(content: string): TestCaseMetric[] {
   }
 
   const report = newline < 0 && header ? header : JSON.parse(content);
+  if (Array.isArray(report.tests) && report.summary && typeof report.exitcode === 'number') {
+    return pytestCases(report.tests);
+  }
   if (report.testResults) return jestCases(report);
   if (Array.isArray(report.suites)) return playwrightCases(report.suites);
   if (Array.isArray(report.results?.tests)) return ctrfCases(report.results.tests);
