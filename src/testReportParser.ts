@@ -140,10 +140,10 @@ export function parseJunitXml(xmlContent: string): TestCaseMetric[] {
   const parsed = xmlParser.parse(xmlContent) as Record<string, unknown>;
   const cases: TestCaseMetric[] = [];
 
-  function extractSuite(suiteNode: Record<string, unknown>, parentSuiteName = ''): void {
+  function extractSuite(suiteNode: Record<string, unknown>, parentSuiteName = '', parentFile?: string): void {
     const suiteName =
       String(suiteNode['@_name'] ?? parentSuiteName ?? 'default-suite').trim() || 'default-suite';
-    const suiteFile = suiteNode['@_file'] ? String(suiteNode['@_file']) : undefined;
+    const suiteFile = suiteNode['@_file'] ? String(suiteNode['@_file']) : parentFile;
 
     for (const tc of toArray(
       suiteNode.testcase as Record<string, unknown> | Record<string, unknown>[]
@@ -178,7 +178,7 @@ export function parseJunitXml(xmlContent: string): TestCaseMetric[] {
       suiteNode.testsuite as Record<string, unknown> | Record<string, unknown>[]
     )) {
       if (nested && typeof nested === 'object') {
-        extractSuite(nested, suiteName);
+        extractSuite(nested, suiteName, suiteFile);
       }
     }
   }

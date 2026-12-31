@@ -13,6 +13,18 @@ import {
 } from '../src/testReportParser';
 
 describe('testReportParser', () => {
+  it('inherits nested JUnit files while preferring the nearest explicit path', () => {
+    const cases = parseJunitXml(`<testsuite file="outer.py">
+      <testsuite name="nested">
+        <testcase name="inherited"/>
+        <testcase name="explicit" file="case.py"/>
+        <testsuite file="inner.py"><testcase name="inner"/></testsuite>
+      </testsuite>
+      <testsuite><testcase name="sibling"/></testsuite>
+    </testsuite>`);
+    expect(cases.map(tc => tc.file)).toEqual(['outer.py', 'case.py', 'inner.py', 'outer.py']);
+  });
+
   it('splits report path lists without breaking brace expressions', () => {
     expect(splitReportPaths('reports/*.{xml,json}, coverage/vitest.json\njunit.xml')).toEqual([
       'reports/*.{xml,json}',
