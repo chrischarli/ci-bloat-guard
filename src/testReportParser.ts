@@ -200,7 +200,7 @@ export function parseJunitXml(xmlContent: string): TestCaseMetric[] {
 }
 
 export function parseJestOrVitestJson(jsonContent: string): TestCaseMetric[] {
-  return jestCases(JSON.parse(jsonContent));
+  return jestCases(JSON.parse(jsonContent.trimStart()));
 }
 
 function jestCases(parsed: {
@@ -378,7 +378,7 @@ function parseJsonReport(content: string): TestCaseMetric[] {
     return rustCases(trimmed.split('\n'));
   }
 
-  const report = newline < 0 && header ? header : JSON.parse(content);
+  const report = newline < 0 && header ? header : JSON.parse(trimmed);
   if (report.testResults) return jestCases(report);
   if (Array.isArray(report.suites)) return playwrightCases(report.suites);
   if (Array.isArray(report.results?.tests)) return ctrfCases(report.results.tests);
