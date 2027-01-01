@@ -54,7 +54,7 @@ export function collectUntrackedDiffFiles(cwd: string, testFilePatterns: string[
   const customPatterns = compilePathGlobs(testFilePatterns);
   let rawList = '';
   try {
-    rawList = execFileSync('git', ['ls-files', '--others', '--exclude-standard'], {
+    rawList = execFileSync('git', ['ls-files', '-z', '--others', '--exclude-standard'], {
       cwd,
       encoding: 'utf8',
       maxBuffer: 10 * 1024 * 1024,
@@ -64,10 +64,7 @@ export function collectUntrackedDiffFiles(cwd: string, testFilePatterns: string[
     return [];
   }
 
-  const untrackedPaths = rawList
-    .split(/\r?\n/)
-    .map((p) => p.trim())
-    .filter(Boolean);
+  const untrackedPaths = rawList.split('\0').filter(Boolean);
 
   const files: PullRequestDiffFile[] = [];
   for (const relPath of untrackedPaths) {
